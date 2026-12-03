@@ -2,6 +2,7 @@ import html
 import re
 import threading
 import time
+import urllib.parse
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QFrame,
     QApplication, QAbstractButton
@@ -20,12 +21,84 @@ from .ui_icons import (
     LexiconCardFrame, enhance_scroll_area,
     supports_win11_native_chrome, apply_native_win11_chrome, enforce_window_topmost,
 )
-from typing import Dict, Any, Callable, Optional, List
+from typing import Dict, Any, Callable, Optional, List, Tuple
 
 def make_word_id(word: str) -> str:
     return f"word_{word.strip().lower()}"
 
 FONT_FAMILY_SANS = "\"Segoe UI Variable Text\", \"Segoe UI\", \"Microsoft YaHei UI\", sans-serif"
+
+_DEF_REF_WORD = r"[A-Za-z][A-Za-z'’\-]*[A-Za-z]"
+_DEF_REF_SUFFIX_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])({_DEF_REF_WORD})"
+    r"(?=(?:\s*[（(][^）)]{1,40}[）)])?\s*的?\s*"
+    r"(?:"
+    r"(?:名词|动词|形容词|副词)?(?:复数|单数)"
+    r"|过去式(?:(?:和|及|、|与)过去分词)?"
+    r"|过去分词|现在分词"
+    r"|第三人称单数|三单|-?ing\s*形式"
+    r"|比较级|最高级"
+    r"|(?:名词|动词|形容词|副词)形式"
+    r"|所有格|变体|变形|异体|简写体?|缩写|缩略|拼写|拼法|比喻义|派生词|衍生词"
+    r")(?:形式|形)?)"
+)
+_DEF_REF_PREFIX_RE = re.compile(
+    r"(?:(?:=|＝|等于|亦作|亦拼作|亦写作|参见|详见|相当于|原形(?:为|是|[:：])?|原型(?:为|是|[:：])?|来自|源自)\s*"
+    r"|(?:(?<=[\(\（\s,，;；—\-])|^)(?:同|见)\s*)"
+    rf"(?<![A-Za-z0-9_])({_DEF_REF_WORD}(?:\s+{_DEF_REF_WORD})?)(?!\s*[A-Za-z0-9_])"
+)
+
+
+def _escape_qt_richtext(text: str) -> str:
+    return html.escape(text, quote=False).replace("&#x27;", "'")
+
+
+def format_definition_cn_html(cn_text: str, current_word: str = "") -> Tuple[str, bool]:
+    """
+    将释义中的词形原形/关联词（如 “interleaf 的复数形”、“abide的过去式”、“=acclimatize”）
+    渲染为可点击内联链接（href="word:<target>"），保留其余文本并安全转义 HTML。
+    """
+    if not cn_text:
+        return "", False
+
+    cur_norm = (current_word or "").strip().lower()
+    raw_spans: List[Tuple[int, int, str]] = []
+    for rx in (_DEF_REF_SUFFIX_RE, _DEF_REF_PREFIX_RE):
+        for m in rx.finditer(cn_text):
+            word_txt = (m.group(1) or "").strip()
+            if not word_txt or word_txt.lower() == cur_norm:
+                continue
+            raw_spans.append((m.start(1), m.end(1), word_txt))
+
+    if not raw_spans:
+        return _escape_qt_richtext(cn_text), False
+
+    raw_spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    spans: List[Tuple[int, int, str]] = []
+    last_end = -1
+    for start, end, word_txt in raw_spans:
+        if start < last_end:
+            continue
+        spans.append((start, end, word_txt))
+        last_end = end
+
+    parts: List[str] = []
+    cursor = 0
+    link_color = LEXICON_THEME["mauve"]
+    for start, end, word_txt in spans:
+        if start > cursor:
+            parts.append(_escape_qt_richtext(cn_text[cursor:start]))
+        encoded_target = urllib.parse.quote(word_txt.replace("’", "'"), safe="")
+        esc_word = _escape_qt_richtext(word_txt)
+        parts.append(
+            f"<a href='word:{encoded_target}' "
+            f"style='color:{link_color}; text-decoration:underline; font-weight:500;'>{esc_word}</a>"
+        )
+        cursor = end
+    if cursor < len(cn_text):
+        parts.append(_escape_qt_richtext(cn_text[cursor:]))
+
+    return "".join(parts), True
 
 
 class PhoneticButton(QWidget):
@@ -1403,21 +1476,40 @@ class DictionaryCard(QWidget):
         )
         self.drill_down_word(selected_text, ctx)
 
-    def drill_down_word(self, target_text: str, context_sentence: str = ""):
-        """从段落/重点短语钻取到特定单词或短语的完整词典详情页，并压入历史栈支持返回。"""
+    def _on_definition_link_activated(self, href: str):
+        """点击释义中嵌入的原形/关联词链接（如 “interleaf 的复数形” 中的 interleaf），钻取查看其完整释义。"""
+        if not href or not href.startswith("word:"):
+            return
+        target = urllib.parse.unquote(href[5:]).strip()
+        if not target:
+            return
+        self.drill_down_word(target, context_sentence="", preserve_context=False)
+
+    def _on_definition_link_hovered(self, label: QLabel, href: str):
+        if href and href.startswith("word:"):
+            target = urllib.parse.unquote(href[5:]).strip()
+            label.setToolTip(f"点击查看 “{target}” 释义" if target else "")
+        else:
+            label.setToolTip("")
+
+    def drill_down_word(self, target_text: str, context_sentence: str = "", preserve_context: bool = True):
+        """从段落/重点短语/释义关联词钻取到特定单词或短语的完整词典详情页，并压入历史栈支持返回。"""
         target_text = (target_text or "").strip()
         if not target_text:
             return
         if self.current_data:
             self._history_stack.append(dict(self.current_data))
         from .dictionary_service import lookup_fast
-        ctx = (
-            context_sentence.strip()
-            or self.full_original_text
-            or (self.current_data.get("context_sentence", "") if self.current_data else "")
-        )
+        if preserve_context:
+            ctx = (
+                context_sentence.strip()
+                or self.full_original_text
+                or (self.current_data.get("context_sentence", "") if self.current_data else "")
+            )
+        else:
+            ctx = context_sentence.strip()
         new_data = lookup_fast(target_text, ctx)
-        if self.current_data and len(self.current_data.get("word", "").split()) > 3:
+        if preserve_context and self.current_data and len(self.current_data.get("word", "").split()) > 3:
             cur_defs = self.current_data.get("definitions") or []
             cur_cn = cur_defs[0].get("cn", "") if cur_defs else ""
             if (
@@ -1855,11 +1947,13 @@ class DictionaryCard(QWidget):
                     cn_lbl.setStyleSheet(f"color: {LEXICON_THEME['text']}; font-size: 14px; font-weight: 500; font-family: {FONT_FAMILY_SANS};")
                 self.defs_layout.addWidget(cn_lbl)
             else:
-                esc_pos = html.escape(pos, quote=False).replace("&#x27;", "'")
-                esc_cn = html.escape(cn_text, quote=False).replace("&#x27;", "'")
+                esc_pos = _escape_qt_richtext(pos)
+                has_ref_links = False
                 if is_loading:
+                    esc_cn = _escape_qt_richtext(cn_text)
                     cn_lbl = QLabel(f"<span style='color:#9CA3AF; font-size:13px; font-style:italic;'>{esc_cn}</span>")
                 else:
+                    cn_html, has_ref_links = format_definition_cn_html(cn_text, cur_word)
                     is_partial = bool(self.current_data and self.current_data.get("translation_status") == "offline_partial")
                     num_prefix = f"<span style='color:{LEXICON_THEME['mauve']}; font-weight:500;'>{idx + 1}.</span> " if len(defs) > 1 else ""
                     pos_prefix = (
@@ -1867,10 +1961,17 @@ class DictionaryCard(QWidget):
                         if (is_partial or len(defs) > 1) and pos and not any(k in pos for k in ("短语", "释义", "长句", "译文"))
                         else ""
                     )
-                    cn_lbl = QLabel(f"{num_prefix}{pos_prefix}<span style='color:{LEXICON_THEME['text']}; font-size:13.5px; font-weight:400;'>{esc_cn}</span>")
+                    cn_lbl = QLabel(f"{num_prefix}{pos_prefix}<span style='color:{LEXICON_THEME['text']}; font-size:13.5px; font-weight:400;'>{cn_html}</span>")
                 cn_lbl.setTextFormat(Qt.TextFormat.RichText)
                 cn_lbl.setWordWrap(True)
                 cn_lbl.setStyleSheet(f"font-family: {FONT_FAMILY_SANS};")
+                if has_ref_links:
+                    cn_lbl._has_clickable_links = True
+                    cn_lbl.setOpenExternalLinks(False)
+                    cn_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    cn_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+                    cn_lbl.linkActivated.connect(self._on_definition_link_activated)
+                    cn_lbl.linkHovered.connect(lambda href, lbl=cn_lbl: self._on_definition_link_hovered(lbl, href))
                 self.defs_layout.addWidget(cn_lbl)
 
                 # 只有真正具备完整英文学术释义（且绝不是目标词自身或重复回显）时才呈现次级英文行
@@ -2124,7 +2225,7 @@ class DictionaryCard(QWidget):
     def _is_interactive_child(self, pt: QPoint) -> bool:
         w = self.childAt(pt)
         while w is not None and w is not self:
-            if isinstance(w, (QAbstractButton, ZenCollectButton, VectorIconButton, PhoneticButton)):
+            if isinstance(w, (QAbstractButton, ZenCollectButton, VectorIconButton, PhoneticButton)) or getattr(w, "_has_clickable_links", False):
                 return True
             w = w.parentWidget()
         return False

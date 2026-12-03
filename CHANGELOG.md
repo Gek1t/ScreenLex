@@ -1,5 +1,17 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.3 (2026-12-03)
+
+> **释义内嵌原形/关联词一键点击查词**：当识别到屈折变体、派生词或同义交叉引用词条（如 `interleaves` → `interleaf 的复数形`、`abode` → `abide的过去式和过去分词`、`acclimatise` → `<主英>=acclimatize`）时，释义中的目标英文词自动高亮为可点击链接，点按即钻取查看原形完整释义并支持 `← 返回` 原词条。
+
+- **释义关联词自动识别与安全富文本渲染（[`desktop/dictionary_window.py`](desktop/dictionary_window.py)）**：
+  - 新增 `format_definition_cn_html`，覆盖复数/单数、过去式/过去分词/现在分词/ing形式、第三人称单数/三单、比较级/最高级、变体/异体/简写/缩写/所有格以及 `=`/`等于`/`同`/`亦作`/`参见`/`见`/`原形`/`源自` 等常见词典交叉引用格式；
+  - 自动跳过与当前词头相同的自引用与非关联英文缩写/公式（如 `LIFO`、`O(log n)`、`Pa`），采用原文分段匹配后转义策略，杜绝 `&#x27;` 与尖括号实体破坏；
+  - 链接复用 Editorial 陈玫主题色 `#816D70` 与下划线交互样式，悬停显示目标词提示，关闭焦点虚线框保持卡片整洁。
+- **关联词钻取导航与触屏滚动区透传兼容（[`desktop/dictionary_window.py`](desktop/dictionary_window.py)、[`desktop/ui_icons.py`](desktop/ui_icons.py)）**：
+  - 点击关联词通过 `drill_down_word(..., preserve_context=False)` 压入历史栈并独立查询原形释义与双轨音标（避免误携带无关原词作为语境例句），点击顶部 `← 返回` 秒级还原上级词条；
+  - 在 `SmoothScrollController._dispatch_touch_tap` 与 `DictionaryCard._is_interactive_child` 中兼容 `_has_clickable_links` 标签，确保触控屏在可滚动卡片内轻点关联词同样稳定触发。
+
 ## v2.4.2 (2026-11-25)
 
 > **透明字幕彩色/混合背景自适应对比度优化**：解决深蓝衣物、中灰/彩色背景以及“亮底+深衣”混合讲课画面下透明字幕误切深字、边缘发糊不易辨识的问题，同时 100% 保持原有纯黑/纯白高对比场景的零描边干净质感。

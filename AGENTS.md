@@ -369,7 +369,16 @@
    - **包体字节级脱敏审计**：对 `.zip` 归档内全部条目执行字节级隐私扫描（确认 `0` 个人信息与开发期残留）并计算 SHA-256 校验码。
    - **文档联动、打标与 API 发布**：同步更新 `README.md` 的 Release 徽章与压缩包下载名、`CHANGELOG.md` 与 `AGENTS.md`，执行全库隐私扫描与局部 Git 身份核验，提交推送 `main` 后以匿名身份打注释标签 `git tag -a v<X.Y.Z>` 并推送标签；仅在内存中通过本机 Git Credential Manager（`git credential fill`）读取凭据调用 GitHub Releases API（严禁将 Token 打印到终端、日志或写入文件），创建 `v<X.Y.Z>` Release 并流式上传 `.zip` 附件，最后通过 API 核验远端 `state == "uploaded"` 且附件字节数与本地压缩包完全一致。
 
+---
 
+## 26. 🔗 词典释义内嵌关联词点击跳转与触屏透传规约
 
+1. **原文分段定位 + 安全富文本转义**：
+   - 在 `desktop/dictionary_window.py` 的 `format_definition_cn_html` 中，必须先在未转义的原始 `cn_text` 上定位原形/关联词跨度，再对普通片段与目标词分别执行 `_escape_qt_richtext` 并对 `href` 做 `urllib.parse.quote`，严禁先 HTML 转义再正则匹配导致破坏 `&lt;` / `&amp;` 实体或产生 `&#x27;` 乱码；
+   - 必须过滤与 `current_word` 大小写无关相等的自引用，并避免误链接 `LIFO`/`O(log n)` 等技术缩写与公式。
+2. **无焦点框内联链接与触屏可滚动区透传**：
+   - 含链接的释义 `QLabel` 必须设置 `Qt.TextInteractionFlag.LinksAccessibleByMouse`、`Qt.FocusPolicy.NoFocus`、`setOpenExternalLinks(False)` 与 `_has_clickable_links = True`，防止点击出现系统焦点虚线框；
+   - `SmoothScrollController._dispatch_touch_tap` 与 `DictionaryCard._is_interactive_child` 必须识别 `_has_clickable_links`，确保在可滚动卡片中触控轻点释义链接 100% 透传触发 `linkActivated`；
+   - 关联词跳转调用 `drill_down_word(..., preserve_context=False)`，既压入 `_history_stack` 支持 `← 返回`，又不把无关原词拖入作为目标词的语境例句。
 
 

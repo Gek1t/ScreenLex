@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-1C1C1C?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20%7C%20PySide6-3776AB?style=flat-square)
 ![Offline Dict](https://img.shields.io/badge/Offline%20Lexicon-52%2C513%20Words-816D70?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v2.4.2-10B981?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v2.4.3-10B981?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -18,7 +18,7 @@
   - **轻点单词**：0ms 命中使用预提取/按需定位词块并弹出学术词典卡片；
   - **直线横划 / 跨行拖选**：顺滑穿透行内词块或按阅读顺序连片选中长难句；
   - **闭合画圈（Lasso） / 矩形拉框**：广义卷绕数几何判定 + 自适应起笔引线/甩尾剔除，精准捕获手写笔记与排版文本。
-- **指尖分流手势**：选词后下滑直接秒存生词本（不弹窗打断阅读），上滑取消，原位抬手展开词典详卡，词典原文区内还支持**二次点击/划选钻取查词**。
+- **指尖分流手势与钻取查词**：选词后下滑直接秒存生词本（不弹窗打断阅读），上滑取消，原位抬手展开词典详卡；词典原文区支持**二次点击/划选钻取查词**，释义中出现的原形/关联词（如 `interleaf 的复数形`、`abide的过去式`）同样支持直接点击跳转并一键 `← 返回`。
 - **印刷体 + 手写双引擎 OCR 融合**：Windows 原生 WinRT OCR 与本地离线 RapidOCR（色彩墨迹分离 + DBNet 自适应 Padding）并发融合，兼顾 PPT 课件、PDF 论文与彩色手写板书。
 
 ### 2. 52,513 词真·离线全词库 + 联网双轨增强
@@ -54,7 +54,7 @@
 ## 快速开始
 
 ### 方式一：下载绿色便携版（推荐）
-1. 前往 **[Releases](https://github.com/Gek1t/ScreenLex/releases/latest)** 下载最新的 `ScreenLex_v2.4.2_Windows_x64.zip`；
+1. 前往 **[Releases](https://github.com/Gek1t/ScreenLex/releases/latest)** 下载最新的 `ScreenLex_v2.4.3_Windows_x64.zip`；
 2. 解压到本地目录后，进入 `ScreenLex/` 文件夹直接双击运行 `ScreenLex.exe`；
 3. 屏幕边缘出现停靠微柄、系统托盘出现图标即表示已就绪（右键微柄或托盘可打开**设置**、**生词本**、**实时双语字幕**）。
 
@@ -100,8 +100,8 @@ pyinstaller ScreenLex.spec --noconfirm
 ├── run_desktop.py               # 桌面端主入口（单实例互斥、ONNX/WinRT 初始化时序、异常日志）
 ├── ScreenLex.spec               # PyInstaller 发行打包配置
 ├── requirements.txt             # Windows 运行时依赖清单
-├── CHANGELOG.md                 # 全版本更新日志（当前最新 v2.4.2）
-├── AGENTS.md                    # 架构约束与 Windows/Qt 踩坑规范（§§1-25）
+├── CHANGELOG.md                 # 全版本更新日志（当前最新 v2.4.3）
+├── AGENTS.md                    # 架构约束与 Windows/Qt 踩坑规范（§§1-26）
 ├── docs/screenshots/            # 界面截图资产
 └── desktop/
     ├── app.py                   # 全局协调器、托盘、热键调度、开机自启与窗口生命周期

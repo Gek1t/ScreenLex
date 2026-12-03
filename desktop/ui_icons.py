@@ -1273,7 +1273,7 @@ class SmoothScrollController(QObject):
             if isinstance(w, QAbstractButton):
                 w.click()
                 return
-            if hasattr(w, "_on_clicked") and hasattr(w, "_word_data"):
+            if (hasattr(w, "_on_clicked") and hasattr(w, "_word_data")) or getattr(w, "_has_clickable_links", False):
                 gpos = QPointF(self._viewport.mapToGlobal(local_pt))
                 lpos = QPointF(w.mapFrom(self._viewport, local_pt))
                 press = QMouseEvent(
