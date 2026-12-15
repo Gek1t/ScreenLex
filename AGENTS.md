@@ -381,4 +381,19 @@
    - `SmoothScrollController._dispatch_touch_tap` 与 `DictionaryCard._is_interactive_child` 必须识别 `_has_clickable_links`，确保在可滚动卡片中触控轻点释义链接 100% 透传触发 `linkActivated`；
    - 关联词跳转调用 `drill_down_word(..., preserve_context=False)`，既压入 `_history_stack` 支持 `← 返回`，又不把无关原词拖入作为目标词的语境例句。
 
+---
+
+## 27. 🎞️ 字幕一体化阶梯托板、2x 高分屏防漏检与独立双透明度规约
+
+1. **废除全宽外框与模糊羽化雾条，统一采用一体化阶梯 Editorial 托板**：
+   - 严禁在低透明字幕背后绘制半透明渐变羽化雾边（易产生脏污涂改感且仍会透出底层 PPT 重影），也严禁在亮底混合场景下对纯字叠加粗糙 8 向像素描边；
+   - `BilingualSubtitleWindow` 统一通过 `_build_fused_stepped_plate_path` + `_draw_fused_stepped_plate` 将可见中英文行宽融合为无内缝的阶梯轮廓（行宽差 `< 28px` 自动对齐，长英短中收窄不遮挡底层左右侧文本），碰撞/跨界时以高不透明度哑光纸/墨托板彻底隔绝底层文字，干净均匀背景则维持零托板纯字。
+2. **2x 高分屏 `<= 2px` 物理步长与上升沿局部滑动窗检测**：
+   - `sample_screen_region_rgb(..., return_clutter=True)` 必须将物理横向/纵向步长限制在 `<= 2px`（严禁使用 `w // 180` 等大步长导致 2x 缩放屏跳过 13pt 细笔画）；
+   - `_compute_clutter_and_dom_bg` 必须结合 RGB 与亮度上升沿计数（单条 `1px` 水平/垂直图表线每行至多 1 个上升沿，零误触）与局部 4 分箱滑动窗（捕获局部 25% 宽度半行叠字），并附带 `0.65s` 静默保持防抖避免连续切句闪烁。
+3. **三态色彩模式（`auto` / `dark` / `light`）与底板/字体不透明度物理拆耦**：
+   - 仅 `hud_theme == "auto"` 时启用后台背景采样与自适应变色（深色视频 `dom_luma < 95` 强制墨黑托板防闪白卡）；锁定 `dark` 或 `light` 时必须停用后台采样并严格遵循用户所选阶梯托板与字色，绝不反向覆盖用户选择；
+   - `plate_opacity_pct`（`0–100`，仅控制阶梯托板填充/细边/二次衰减投影）与 `text_opacity_pct`（`20–100`，仅控制 `InteractiveSubtitleText` 与 `_ShadowLabel` 的 `rgba` 字体透明度）必须完全独立；`InteractiveSubtitleText.set_palette_colors` 与 `_ShadowLabel.set_text_color` 必须经 `_parse_qcolor` 解析 `rgba(...)` 防止 `QColor` 拒收带透明通道字符串；悬停控制栏 `_HudTopBar` 始终维持独立暗色紧凑衬底与高对比亮色图标。
+
+
 

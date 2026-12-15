@@ -79,13 +79,18 @@ HUD_WIDTH_PRESETS = {
     "wide": 1040,
 }
 HUD_WEIGHT_CHOICES = ("light", "normal", "bold")
+HUD_THEME_CHOICES = ("auto", "dark", "light")
+HUD_MIN_OPACITY_PCT = 20
 DEFAULT_HUD_SETTINGS: Dict[str, Any] = {
     "font_size_pt": 13.5,
     "font_weight": "normal",
-    "bg_opacity_pct": 92,
+    "plate_opacity_pct": 100,
+    "text_opacity_pct": 100,
+    "hud_opacity_pct": 100,
+    "bg_opacity_pct": 100,
     "display_lang": "bilingual",
     "width_preset": "medium",
-    "hud_theme": "dark",
+    "hud_theme": "auto",
     "auto_follow": True,
     "user_pos": None,
 }
@@ -192,10 +197,124 @@ _gdi32.CreateDIBSection.argtypes = [
 _gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 
 
-def sample_screen_region_rgb(x: int, y: int, w: int, h: int) -> Optional[Any]:
+def _compute_clutter_and_dom_bg(arr_rgb: Any) -> Tuple[float, Tuple[float, float, float]]:
+    """
+    分析背景切片中的高频笔画/叠加文字碰撞密度 (clutter_ratio: 0..1) 与平坦区域主背景色 (dom_rgb)。
+    支持 2x 高分屏细笔画检测、红/蓝彩色标题检测与局部半行叠字滑动窗检测，
+    同时对干净白底、纯暗底与单条 1px 图表细线保持零误触。
+    """
+    if _np is None or not hasattr(arr_rgb, "shape"):
+        return 0.0, (28.0, 28.0, 28.0)
+    if arr_rgb.ndim != 3 or arr_rgb.shape[0] < 4 or arr_rgb.shape[1] < 12:
+        return 0.0, (28.0, 28.0, 28.0)
+    sh, sw, _ = arr_rgb.shape
+    luma = 0.2126 * arr_rgb[:, :, 0] + 0.7152 * arr_rgb[:, :, 1] + 0.0722 * arr_rgb[:, :, 2]
+
+    dx_luma = _np.abs(luma[:, 1:] - luma[:, :-1])
+    dx_rgb = _np.max(_np.abs(arr_rgb[:, 1:, :] - arr_rgb[:, :-1, :]), axis=2)
+    edge_x = (dx_luma >= 18.0) | (dx_rgb >= 26.0)
+    # 上升沿计数：单条 1px 竖线每行最多 1 个上升沿；真实文字笔画每行具有 >=2 个独立上升沿
+    rising_x = edge_x.copy()
+    if rising_x.shape[1] > 1:
+        rising_x[:, 1:] = edge_x[:, 1:] & (~edge_x[:, :-1])
+
+    n_bins = min(24, max(6, sw // 8))
+    edges = _np.linspace(0, sw, n_bins + 1, dtype=int)
+    busy_flags: List[int] = []
+    for i in range(n_bins):
+        c0, c1 = int(edges[i]), int(edges[i + 1])
+        if c1 - c0 < 3:
+            busy_flags.append(0)
+            continue
+        patch = arr_rgb[:, c0:c1, :]
+        p_med = _np.median(patch.reshape(-1, 3), axis=0)
+        cdist = _np.max(_np.abs(patch - p_med), axis=2)
+        stroke_ratio = float(_np.mean(cdist >= 28.0))
+        ec1 = min(c1 - 1, rising_x.shape[1])
+        if ec1 <= c0:
+            busy_flags.append(0)
+            continue
+        r_slice = rising_x[:, c0:ec1]
+        row_crossings = _np.sum(r_slice, axis=1)
+        active_rows_ratio = float(_np.mean(row_crossings >= 2))
+        mean_crossings = float(_np.mean(row_crossings))
+        is_busy = (
+            (0.035 <= stroke_ratio <= 0.65)
+            and (active_rows_ratio >= 0.20)
+            and (mean_crossings >= 0.65)
+        )
+        busy_flags.append(1 if is_busy else 0)
+
+    total_busy = sum(busy_flags)
+    global_ratio = total_busy / max(1, len(busy_flags))
+    # 局部连续窗口检测（约 2~3 个词宽度）：捕获仅占字幕左半/右半的局部 PPT 叠字碰撞
+    local_boost = 0.0
+    win_k = min(4, len(busy_flags))
+    if win_k >= 3 and total_busy >= 3:
+        for i in range(0, len(busy_flags) - win_k + 1):
+            if sum(busy_flags[i : i + win_k]) >= max(3, win_k - 1):
+                local_boost = 0.55
+                break
+    clutter_ratio = max(global_ratio, local_boost)
+
+    dy_all = _np.abs(luma[1:, :] - luma[:-1, :])
+    flat = _np.ones((sh, sw), dtype=bool)
+    flat[:, 1:] &= (dx_luma < 14.0)
+    flat[1:, :] &= (dy_all < 14.0)
+    flat_px = arr_rgb[flat] if int(flat.sum()) >= max(12, int(sh * sw * 0.15)) else arr_rgb.reshape(-1, 3)
+    dom_med = _np.median(flat_px, axis=0)
+    dom_rgb = (float(dom_med[0]), float(dom_med[1]), float(dom_med[2]))
+    return float(clutter_ratio), dom_rgb
+
+
+def compute_adaptive_plate_state(
+    clutter_ratio: float,
+    halo_strength: float,
+    dom_rgb: Tuple[float, float, float],
+    hud_theme: str,
+    bg_opacity_pct: int = 100,
+    prev_plate_active: bool = False,
+    has_active_text: bool = True,
+) -> Tuple[bool, bool]:
+    """
+    判定字幕外观的阶梯 Editorial 浮动托板激活态与明暗极性：
+    - `dark`（墨黑）/ `light`（暖米纸）：锁定对应阶梯托板风格，绝不随背景乱跳变色；
+    - `auto`（自动）：干净高对比背景维持无底板纯字自动反色；遇到 PPT 叠字、暗图+白底跨界或低对比背景时
+      自动升起一体化阶梯托板（深色视频强制墨黑不闪白卡，亮色/混合课件使用暖米纸）。
+    """
+    ht = str(hud_theme or "auto")
+    if ht == "dark":
+        return True, True
+    if ht == "light":
+        return True, False
+    if not has_active_text:
+        return False, False
+    cr = max(0.0, min(1.0, float(clutter_ratio)))
+    hs = max(0.0, min(1.0, float(halo_strength)))
+    clutter_hit = (cr >= 0.20) if prev_plate_active else (cr >= 0.30)
+    contrast_hit = (hs >= 0.12) if prev_plate_active else (hs >= 0.20)
+    need_plate = bool(clutter_hit or contrast_hit)
+
+    dr, dg, db = float(dom_rgb[0]), float(dom_rgb[1]), float(dom_rgb[2])
+    dom_luma = 0.2126 * dr + 0.7152 * dg + 0.0722 * db
+    # 深色视频画面永不弹出刺眼白卡；亮色/混合课件自动启用暖米纸阶梯托板
+    plate_is_dark = bool(dom_luma < 95.0)
+    return need_plate, plate_is_dark
+
+
+def sample_screen_region_rgb(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    return_grid: bool = False,
+    return_clutter: bool = False,
+) -> Optional[Any]:
     """
     高速采样屏幕区域 RGB 像素样本（Nx3, 0..255）。
     配合 WDA_EXCLUDEFROMCAPTURE 窗体可 0ms 透视采样字幕背后的真实背景色（不采样字幕本身）。
+    return_grid=True 时额外返回采样网格尺寸 (rows, cols)；return_clutter=True 时同时返回碰撞密度与主底色。
     """
     if w <= 4 or h <= 2:
         return None
@@ -234,15 +353,30 @@ def sample_screen_region_rgb(x: int, y: int, w: int, h: int) -> Optional[Any]:
             sub = arr[::step_y, ::step_x, :3][:, :, ::-1]
             if sub.size == 0:
                 return None
-            return _np.ascontiguousarray(sub.reshape(-1, 3), dtype=_np.float32)
+            rows, cols = int(sub.shape[0]), int(sub.shape[1])
+            flat = _np.ascontiguousarray(sub.reshape(-1, 3), dtype=_np.float32)
+            if return_clutter:
+                # 严格保持 <=2px 物理步长（2x 高分屏下即 1px 逻辑像素），绝不跨过细笔画 PPT 正文
+                fy = max(1, min(2, int(h) // 36))
+                fx = max(1, min(2, int(w) // 720))
+                fine_rgb = arr[::fy, ::fx, :3][:, :, ::-1].astype(_np.float32)
+                clutter_ratio, dom_rgb = _compute_clutter_and_dom_bg(fine_rgb)
+                return flat, (rows, cols), clutter_ratio, dom_rgb
+            return (flat, (rows, cols)) if return_grid else flat
         buf = (ctypes.c_ubyte * (int(w) * int(h) * 4)).from_address(bits_ptr.value)
         samples: List[Tuple[int, int, int]] = []
-        for iy in range(0, int(h), step_y):
+        ys = range(0, int(h), step_y)
+        xs = range(0, int(w), step_x)
+        for iy in ys:
             row_off = iy * int(w) * 4
-            for ix in range(0, int(w), step_x):
+            for ix in xs:
                 off = row_off + ix * 4
                 samples.append((int(buf[off + 2]), int(buf[off + 1]), int(buf[off])))
-        return samples or None
+        if not samples:
+            return None
+        if return_clutter:
+            return samples, (len(ys), len(xs)), 0.0, (28.0, 28.0, 28.0)
+        return (samples, (len(ys), len(xs))) if return_grid else samples
     except Exception:
         return None
     finally:
@@ -289,16 +423,23 @@ def analyze_backdrop_contrast(
     alpha: float,
     prev_fg_is_light: Optional[bool] = None,
     prev_halo_strength: float = 0.0,
+    grid_shape: Optional[Tuple[int, int]] = None,
 ) -> Tuple[bool, float]:
     """
     基于透明合成后的有效背景 RGB 样本，计算 Rec.709 感知亮度分位数、WCAG 相对亮度及色度，
+    并在提供二维网格 grid_shape=(rows, cols) 时检测连续词级水平暗块/亮块遮挡（如白底幻灯片左侧嵌入深色照片），
     返回 (fg_is_light, halo_strength)：
-    - 纯黑/纯白高对比背景保持 halo_strength=0.0，延续干净 Editorial 字体质感；
-    - 深蓝衣物、彩色背景或“亮墙+深衣”混合画面自动切为高对比亮字并按最劣局部对比度平滑注入可读性描边。
+    - 纯黑/纯白高对比背景（含白底上的零星细线条）保持 halo_strength=0.0，延续干净 Editorial 字体质感；
+    - 深蓝衣物、彩色背景、局部连续暗图叠加白底等混合画面自动切为高对比字色并注入锐利自适应描边。
     """
     a = max(0.0, min(1.0, float(alpha)))
     inv_a = 1.0 - a
     hr, hg, hb = float(hud_rgb[0]), float(hud_rgb[1]), float(hud_rgb[2])
+
+    has_grid = False
+    worst_dark_seg_luma = 255.0
+    worst_dark_seg_y = 1.0
+    worst_bright_seg_y = 0.0
 
     if _np is not None and hasattr(rgb_samples, "shape"):
         arr = _np.asarray(rgb_samples, dtype=_np.float32).reshape(-1, 3)
@@ -318,6 +459,31 @@ def analyze_backdrop_contrast(
         y15, y85 = [float(v) for v in _np.percentile(rel_y, [15, 85])]
         c50 = float(_np.median(chroma))
         deep_dark_ratio = float(_np.mean(luma < 100.0))
+
+        if grid_shape is not None and len(grid_shape) == 2:
+            rows, cols = int(grid_shape[0]), int(grid_shape[1])
+            if rows >= 2 and cols >= 6 and rows * cols == eff.shape[0]:
+                has_grid = True
+                luma_2d = luma.reshape(rows, cols)
+                y_2d = rel_y.reshape(rows, cols)
+                seg_w = max(2, cols // 8)
+                bands = [(luma_2d, y_2d)]
+                if rows >= 6:
+                    mid = rows // 2
+                    bands.append((luma_2d[:mid, :], y_2d[:mid, :]))
+                    bands.append((luma_2d[mid:, :], y_2d[mid:, :]))
+                for b_luma, b_y in bands:
+                    col_l = _np.median(b_luma, axis=0)
+                    col_y = _np.median(b_y, axis=0)
+                    for ci in range(0, cols - seg_w + 1):
+                        seg_l = float(_np.mean(col_l[ci : ci + seg_w]))
+                        seg_y = float(_np.mean(col_y[ci : ci + seg_w]))
+                        if seg_l < worst_dark_seg_luma:
+                            worst_dark_seg_luma = seg_l
+                        if seg_y < worst_dark_seg_y:
+                            worst_dark_seg_y = seg_y
+                        if seg_y > worst_bright_seg_y:
+                            worst_bright_seg_y = seg_y
     else:
         pts = list(rgb_samples or [])
         if not pts:
@@ -340,6 +506,34 @@ def analyze_backdrop_contrast(
                 for c in (er, eg, eb)
             )
             rel_ys.append(0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+
+        if grid_shape is not None and len(grid_shape) == 2:
+            rows, cols = int(grid_shape[0]), int(grid_shape[1])
+            if rows >= 2 and cols >= 6 and rows * cols == len(pts):
+                has_grid = True
+                seg_w = max(2, cols // 8)
+                band_ranges = [(0, rows)]
+                if rows >= 6:
+                    mid = rows // 2
+                    band_ranges.extend([(0, mid), (mid, rows)])
+                for r0, r1 in band_ranges:
+                    col_ls: List[float] = []
+                    col_ys: List[float] = []
+                    for c_idx in range(cols):
+                        cl = sorted(lumas[ri * cols + c_idx] for ri in range(r0, r1))
+                        cy = sorted(rel_ys[ri * cols + c_idx] for ri in range(r0, r1))
+                        col_ls.append(_quantile_sorted(cl, 0.50))
+                        col_ys.append(_quantile_sorted(cy, 0.50))
+                    for ci in range(0, cols - seg_w + 1):
+                        seg_l = sum(col_ls[ci : ci + seg_w]) / seg_w
+                        seg_y = sum(col_ys[ci : ci + seg_w]) / seg_w
+                        if seg_l < worst_dark_seg_luma:
+                            worst_dark_seg_luma = seg_l
+                        if seg_y < worst_dark_seg_y:
+                            worst_dark_seg_y = seg_y
+                        if seg_y > worst_bright_seg_y:
+                            worst_bright_seg_y = seg_y
+
         lumas.sort()
         rel_ys.sort()
         chromas.sort()
@@ -353,19 +547,42 @@ def analyze_backdrop_contrast(
         deep_dark_ratio = deep_cnt / len(pts)
 
     if prev_fg_is_light is None:
-        want_dark = (p50 >= 156.0) and (p20 >= 122.0) and (deep_dark_ratio < 0.18) and not (c50 >= 55.0 and p50 < 176.0)
+        has_dark_block = has_grid and (worst_dark_seg_luma <= 106.0)
+        want_dark = (
+            (p50 >= 156.0)
+            and (p20 >= 122.0)
+            and (deep_dark_ratio < 0.18)
+            and not (c50 >= 55.0 and p50 < 176.0)
+            and not has_dark_block
+        )
         fg_is_light = not want_dark
     elif prev_fg_is_light:
-        can_go_dark = (p50 >= 166.0) and (p20 >= 134.0) and (deep_dark_ratio < 0.14) and not (c50 >= 50.0 and p50 < 184.0)
+        has_dark_block = has_grid and (worst_dark_seg_luma <= 116.0)
+        can_go_dark = (
+            (p50 >= 166.0)
+            and (p20 >= 134.0)
+            and (deep_dark_ratio < 0.14)
+            and not (c50 >= 50.0 and p50 < 184.0)
+            and not has_dark_block
+        )
         fg_is_light = not can_go_dark
     else:
-        fg_is_light = (p50 <= 146.0) or (p20 <= 112.0) or (deep_dark_ratio >= 0.22) or (c50 >= 62.0 and p50 <= 166.0)
+        has_dark_block = has_grid and (worst_dark_seg_luma <= 102.0)
+        fg_is_light = (
+            (p50 <= 146.0)
+            or (p20 <= 112.0)
+            or (deep_dark_ratio >= 0.22)
+            or (c50 >= 62.0 and p50 <= 166.0)
+            or has_dark_block
+        )
 
     if fg_is_light:
-        cr_worst = (0.955 + 0.05) / (y85 + 0.05)
+        eff_y_bright = max(y85, worst_bright_seg_y) if has_grid else y85
+        cr_worst = (0.955 + 0.05) / (eff_y_bright + 0.05)
         raw_halo = 0.0 if cr_worst >= 5.5 else min(1.0, (5.5 - cr_worst) / (5.5 - 1.4)) * 0.88
     else:
-        cr_worst = (y15 + 0.05) / (0.015 + 0.05)
+        eff_y_dark = min(y15, worst_dark_seg_y) if has_grid else y15
+        cr_worst = (eff_y_dark + 0.05) / (0.015 + 0.05)
         raw_halo = 0.0 if cr_worst >= 5.5 else min(1.0, (5.5 - cr_worst) / (5.5 - 1.6)) * 0.72
 
     if raw_halo < 0.08:
@@ -552,22 +769,26 @@ def _draw_halo_text(
     text: str,
     strength: float,
     dark_halo: bool,
+    radius_scale: float = 1.0,
 ):
     """为混杂或低对比度背景下的透明字幕绘制锐利自适应可读性描边与轻微投影。"""
     s = max(0.0, min(1.0, float(strength)))
     if s <= 0.02 or not text:
         return
-    base = (10, 12, 16) if dark_halo else (250, 249, 246)
+    rs = max(0.6, min(1.4, float(radius_scale)))
+    base = (10, 12, 16) if dark_halo else (252, 251, 248)
     if dark_halo:
-        painter.setPen(QColor(base[0], base[1], base[2], max(0, min(255, int(round(130 * s))))))
-        painter.drawText(rect.translated(0.0, 1.5), flags, text)
-    cardinal_a = max(0, min(255, int(round(165 * s))))
-    diag_a = max(0, min(255, int(round(115 * s))))
+        painter.setPen(QColor(base[0], base[1], base[2], max(0, min(255, int(round(140 * s))))))
+        painter.drawText(rect.translated(0.0, 1.45 * rs), flags, text)
+    r_card = 1.05 * rs
+    r_diag = 0.80 * rs
+    cardinal_a = max(0, min(255, int(round((228 if dark_halo else 238) * min(1.0, s * 1.12)))))
+    diag_a = max(0, min(255, int(round((178 if dark_halo else 188) * min(1.0, s * 1.06)))))
     painter.setPen(QColor(base[0], base[1], base[2], cardinal_a))
-    for dx, dy in ((-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)):
+    for dx, dy in ((-r_card, 0.0), (r_card, 0.0), (0.0, -r_card), (0.0, r_card)):
         painter.drawText(rect.translated(dx, dy), flags, text)
     painter.setPen(QColor(base[0], base[1], base[2], diag_a))
-    for dx, dy in ((-0.85, -0.85), (0.85, -0.85), (-0.85, 0.85), (0.85, 0.85)):
+    for dx, dy in ((-r_diag, -r_diag), (r_diag, -r_diag), (-r_diag, r_diag), (r_diag, r_diag)):
         painter.drawText(rect.translated(dx, dy), flags, text)
 
 
@@ -644,12 +865,12 @@ class InteractiveSubtitleText(QWidget):
         self.update()
 
     def set_underline_color(self, color: str):
-        self._underline_color = QColor(color)
+        self._underline_color = self._parse_qcolor(color)
         self.update()
 
     def set_palette_colors(self, text_color: str, hover_text_color: str, hover_bg_color: str):
-        self._text_color = QColor(text_color)
-        self._hover_text_color = QColor(hover_text_color)
+        self._text_color = self._parse_qcolor(text_color)
+        self._hover_text_color = self._parse_qcolor(hover_text_color)
         self._hover_bg_color = self._parse_qcolor(hover_bg_color)
         self.update()
 
@@ -732,7 +953,7 @@ class InteractiveSubtitleText(QWidget):
         for tok in tokens:
             tw = fm.horizontalAdvance(tok)
             step = tw if not cur_line else (space_w + tw)
-            if cur_line and (cur_w + step > avail_w - 4):
+            if cur_line and (cur_w + step > avail_w - 6):
                 lines.append(cur_line)
                 cur_line = [(tok, _strip_word_punctuation(tok), tw)]
                 cur_w = tw
@@ -746,7 +967,7 @@ class InteractiveSubtitleText(QWidget):
         y = 2.0
         for line in lines:
             total_line_w = sum(item[2] for item in line) + space_w * max(0, len(line) - 1)
-            x = max(0.0, (avail_w - total_line_w) / 2.0) if self._align_center else 0.0
+            x = max(2.0, (avail_w - total_line_w) / 2.0) if self._align_center else 2.0
             for tok, clean, tw in line:
                 rect = QRectF(x, y, tw, line_h)
                 items.append(
@@ -891,11 +1112,19 @@ class InteractiveSubtitleText(QWidget):
         painter.setFont(self._font)
 
         flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if self._shadow_strength > 0.02:
+            for item in self._word_items:
+                _draw_halo_text(
+                    painter,
+                    item["rect"],
+                    flags,
+                    item["raw"],
+                    self._shadow_strength,
+                    self._dark_halo,
+                )
         for idx, item in enumerate(self._word_items):
             r: QRectF = item["rect"]
             is_active = (idx == self._hovered_idx or idx == self._pressed_idx)
-            if self._shadow_strength > 0.02:
-                _draw_halo_text(painter, r, flags, item["raw"], self._shadow_strength, self._dark_halo)
             if is_active:
                 painter.setPen(self._hover_text_color)
                 painter.drawText(r, flags, item["raw"])
@@ -917,7 +1146,7 @@ class _ShadowLabel(QLabel):
         self._text_color: Optional[QColor] = None
 
     def set_text_color(self, color: str):
-        self._text_color = QColor(color)
+        self._text_color = InteractiveSubtitleText._parse_qcolor(color)
         self.update()
 
     def set_shadow_enabled(self, enabled: bool):
@@ -944,7 +1173,9 @@ class _ShadowLabel(QLabel):
         rect = QRectF(self.contentsRect())
         flags = int(self.alignment()) | (int(Qt.TextFlag.TextWordWrap) if self.wordWrap() else 0)
         txt = self.text()
-        _draw_halo_text(painter, rect, flags, txt, self._shadow_strength, self._dark_halo)
+        px = self.font().pixelSize()
+        r_scale = 0.85 if (px > 0 and px <= 16) else 1.0
+        _draw_halo_text(painter, rect, flags, txt, self._shadow_strength, self._dark_halo, radius_scale=r_scale)
         fg = self._text_color if self._text_color is not None else self.palette().color(QPalette.ColorRole.WindowText)
         painter.setPen(fg)
         painter.drawText(rect, flags, txt)
@@ -1120,6 +1351,7 @@ class _HudStylePopover(QFrame):
     font_size_changed = Signal(float)
     font_weight_changed = Signal(str)
     bg_opacity_changed = Signal(int)
+    text_opacity_changed = Signal(int)
     display_lang_changed = Signal(str)
     width_preset_changed = Signal(str)
     hud_theme_changed = Signal(str)
@@ -1187,7 +1419,7 @@ class _HudStylePopover(QFrame):
         root.addLayout(width_row)
 
         theme_row = self._build_seg_row(
-            [("dark", "墨黑"), ("light", "暖米纸")],
+            [("auto", "自动"), ("dark", "墨黑"), ("light", "暖米纸")],
             self._theme_btns,
             self._on_theme_clicked,
         )
@@ -1242,16 +1474,16 @@ class _HudStylePopover(QFrame):
         )
         root.addLayout(weight_block)
 
-        # 2. 透明度
+        # 2. 底板不透明度（仅作用于字幕周围阶梯托板：填充、1px 细边与微投影）
         op_block = QVBoxLayout()
         op_block.setSpacing(5)
         o_top = QHBoxLayout()
-        l_op = QLabel("透明度")
+        l_op = QLabel("底板不透明度")
         l_op.setFont(_make_ui_font(9.2))
         l_op.setStyleSheet(lbl_qss)
         o_top.addWidget(l_op)
         o_top.addStretch(1)
-        self.opacity_val_lbl = QLabel("92%")
+        self.opacity_val_lbl = QLabel("100%")
         self.opacity_val_lbl.setStyleSheet(val_qss)
         o_top.addWidget(self.opacity_val_lbl)
         op_block.addLayout(o_top)
@@ -1265,6 +1497,30 @@ class _HudStylePopover(QFrame):
         self.opacity_slider.sliderReleased.connect(self.settings_commit_requested.emit)
         op_block.addWidget(self.opacity_slider)
         root.addLayout(op_block)
+
+        # 3. 字体不透明度（仅作用于中英文字幕文字本体）
+        top_block = QVBoxLayout()
+        top_block.setSpacing(5)
+        t_top = QHBoxLayout()
+        l_top = QLabel("字体不透明度")
+        l_top.setFont(_make_ui_font(9.2))
+        l_top.setStyleSheet(lbl_qss)
+        t_top.addWidget(l_top)
+        t_top.addStretch(1)
+        self.text_opacity_val_lbl = QLabel("100%")
+        self.text_opacity_val_lbl.setStyleSheet(val_qss)
+        t_top.addWidget(self.text_opacity_val_lbl)
+        top_block.addLayout(t_top)
+
+        self.text_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.text_opacity_slider.setRange(HUD_MIN_OPACITY_PCT, 100)
+        self.text_opacity_slider.setSingleStep(2)
+        self.text_opacity_slider.setFixedHeight(18)
+        self.text_opacity_slider.setStyleSheet(slider_qss)
+        self.text_opacity_slider.valueChanged.connect(self._on_text_opacity_changed)
+        self.text_opacity_slider.sliderReleased.connect(self.settings_commit_requested.emit)
+        top_block.addWidget(self.text_opacity_slider)
+        root.addLayout(top_block)
 
         div = QFrame()
         div.setFixedHeight(1)
@@ -1329,8 +1585,14 @@ class _HudStylePopover(QFrame):
         self.font_size_changed.emit(float(val))
 
     def _on_opacity_changed(self, val: int):
-        self.opacity_val_lbl.setText("纯字" if val == 0 else f"{val}%")
-        self.bg_opacity_changed.emit(int(val))
+        v = max(0, min(100, int(val)))
+        self.opacity_val_lbl.setText(f"{v}%")
+        self.bg_opacity_changed.emit(v)
+
+    def _on_text_opacity_changed(self, val: int):
+        v = max(HUD_MIN_OPACITY_PCT, min(100, int(val)))
+        self.text_opacity_val_lbl.setText(f"{v}%")
+        self.text_opacity_changed.emit(v)
 
     def _on_lang_clicked(self, key: str):
         for k, b in self._lang_btns.items():
@@ -1367,10 +1629,11 @@ class _HudStylePopover(QFrame):
     def sync_state(self, settings: Dict[str, Any]):
         pt = int(round(float(settings.get("font_size_pt", 13.5))))
         fw = str(settings.get("font_weight", "normal"))
-        op = int(settings.get("bg_opacity_pct", 92))
+        plate_op = int(settings.get("plate_opacity_pct", settings.get("hud_opacity_pct", settings.get("bg_opacity_pct", 100))))
+        text_op = int(settings.get("text_opacity_pct", settings.get("hud_opacity_pct", 100)))
         lang = str(settings.get("display_lang", "bilingual"))
         wp = str(settings.get("width_preset", "medium"))
-        ht = str(settings.get("hud_theme", "dark"))
+        ht = str(settings.get("hud_theme", "auto"))
         auto_follow = bool(settings.get("auto_follow", True))
         user_pos = settings.get("user_pos")
 
@@ -1380,9 +1643,14 @@ class _HudStylePopover(QFrame):
         self.font_val_lbl.setText(f"{self.font_slider.value()}pt")
 
         self.opacity_slider.blockSignals(True)
-        self.opacity_slider.setValue(max(0, min(100, op)))
+        self.opacity_slider.setValue(max(0, min(100, plate_op)))
         self.opacity_slider.blockSignals(False)
-        self.opacity_val_lbl.setText("纯字" if self.opacity_slider.value() == 0 else f"{self.opacity_slider.value()}%")
+        self.opacity_val_lbl.setText(f"{self.opacity_slider.value()}%")
+
+        self.text_opacity_slider.blockSignals(True)
+        self.text_opacity_slider.setValue(max(HUD_MIN_OPACITY_PCT, min(100, text_op)))
+        self.text_opacity_slider.blockSignals(False)
+        self.text_opacity_val_lbl.setText(f"{self.text_opacity_slider.value()}%")
 
         if hasattr(self, "bili_btn"):
             has_auth = BilibiliAuthManager.has_sessdata()
@@ -1996,6 +2264,13 @@ class BilingualSubtitleWindow(QWidget):
 
         self._auto_fg_is_light: Optional[bool] = None
         self._auto_halo_strength: float = 0.0
+        self._auto_en_fg_is_light: Optional[bool] = None
+        self._auto_en_halo_strength: float = 0.0
+        self._auto_cn_fg_is_light: Optional[bool] = None
+        self._auto_cn_halo_strength: float = 0.0
+        self._auto_plate_active: bool = False
+        self._auto_plate_is_dark: bool = False
+        self._auto_plate_hold_until: float = 0.0
         self._backdrop_timer = QTimer(self)
         self._backdrop_timer.setInterval(280)
         self._backdrop_timer.timeout.connect(self._on_backdrop_poll_tick)
@@ -2007,7 +2282,8 @@ class BilingualSubtitleWindow(QWidget):
 
         self._font_size_pt: float = float(DEFAULT_HUD_SETTINGS["font_size_pt"])
         self._font_weight: str = str(DEFAULT_HUD_SETTINGS["font_weight"])
-        self._bg_opacity_pct: int = int(DEFAULT_HUD_SETTINGS["bg_opacity_pct"])
+        self._bg_opacity_pct: int = int(DEFAULT_HUD_SETTINGS["plate_opacity_pct"])
+        self._text_opacity_pct: int = int(DEFAULT_HUD_SETTINGS["text_opacity_pct"])
         self._display_lang: str = str(DEFAULT_HUD_SETTINGS["display_lang"])
         self._width_preset: str = str(DEFAULT_HUD_SETTINGS["width_preset"])
         self._hud_theme: str = str(DEFAULT_HUD_SETTINGS["hud_theme"])
@@ -2681,10 +2957,10 @@ class BilingualSubtitleWindow(QWidget):
         super().closeEvent(event)
 
     def _is_low_opacity_hud(self) -> bool:
-        return self._view_mode == MODE_INPLACE_HUD and self._bg_opacity_pct < 28
+        return self._view_mode == MODE_INPLACE_HUD
 
     def _is_adaptive_contrast_active(self) -> bool:
-        return self._view_mode == MODE_INPLACE_HUD and self._bg_opacity_pct < 60
+        return self._view_mode == MODE_INPLACE_HUD and self._hud_theme == "auto"
 
     def _sync_proximity_watcher(self):
         if self.isVisible() and self._is_low_opacity_hud():
@@ -2700,6 +2976,50 @@ class BilingualSubtitleWindow(QWidget):
             if not self._is_adaptive_contrast_active():
                 self._auto_fg_is_light = None
                 self._auto_halo_strength = 0.0
+                self._auto_en_fg_is_light = None
+                self._auto_en_halo_strength = 0.0
+                self._auto_cn_fg_is_light = None
+                self._auto_cn_halo_strength = 0.0
+                self._auto_plate_active = False
+                self._auto_plate_hold_until = 0.0
+
+    def _compute_en_sample_local_rect(self) -> Optional[QRect]:
+        if not (hasattr(self, "hud_en_widget") and self.hud_en_widget.isVisible() and self.hud_en_widget.height() > 2):
+            return None
+        en_tl = self.hud_en_widget.mapTo(self, QPoint(0, 0))
+        en_box = QRect(en_tl, self.hud_en_widget.size())
+        items = self.hud_en_widget.get_word_items()
+        if items:
+            x1 = min(it["rect"].left() for it in items)
+            x2 = max(it["rect"].right() for it in items)
+            lx1 = max(en_box.left(), int(en_tl.x() + x1) - 14)
+            lx2 = min(en_box.right(), int(en_tl.x() + x2) + 14)
+            if lx2 > lx1:
+                en_box = QRect(lx1, en_box.top(), lx2 - lx1, en_box.height())
+        # 上下外扩 3px 捕获紧贴字幕边缘的底层 PPT 字头/字尾
+        en_box = en_box.adjusted(0, -3, 0, 3).intersected(self.rect())
+        return en_box if en_box.width() > 4 and en_box.height() > 2 else None
+
+    def _compute_cn_sample_local_rect(self) -> Optional[QRect]:
+        if not (
+            hasattr(self, "hud_cn_label")
+            and self.hud_cn_label.isVisible()
+            and self.hud_cn_label.height() > 2
+            and self.hud_cn_label.text().strip()
+        ):
+            return None
+        cn_tl = self.hud_cn_label.mapTo(self, QPoint(0, 0))
+        cn_box = QRect(cn_tl, self.hud_cn_label.size())
+        fm = QFontMetricsF(self.hud_cn_label.font())
+        br = fm.boundingRect(
+            QRectF(0, 0, max(40.0, float(cn_box.width())), 400.0),
+            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter),
+            self.hud_cn_label.text(),
+        )
+        span_w = min(cn_box.width(), max(24, int(round(br.width())) + 28))
+        cx = cn_box.center().x()
+        out = QRect(cx - span_w // 2, cn_box.top(), span_w, cn_box.height()).adjusted(0, -3, 0, 3).intersected(self.rect())
+        return out if out.width() > 4 and out.height() > 2 else None
 
     def _compute_text_sample_local_rect(self) -> QRect:
         """计算紧贴当前中英文字幕实际排版区域（排除 wide 模式下左右空白翼区）的采样矩形。"""
@@ -2713,36 +3033,12 @@ class BilingualSubtitleWindow(QWidget):
             max(8, int(h * (0.46 if top_vis else 0.70))),
         )
         boxes: List[QRect] = []
-        if hasattr(self, "hud_en_widget") and self.hud_en_widget.isVisible() and self.hud_en_widget.height() > 2:
-            en_tl = self.hud_en_widget.mapTo(self, QPoint(0, 0))
-            en_box = QRect(en_tl, self.hud_en_widget.size())
-            items = self.hud_en_widget.get_word_items()
-            if items:
-                x1 = min(it["rect"].left() for it in items)
-                x2 = max(it["rect"].right() for it in items)
-                lx1 = max(en_box.left(), int(en_tl.x() + x1) - 14)
-                lx2 = min(en_box.right(), int(en_tl.x() + x2) + 14)
-                if lx2 > lx1:
-                    en_box = QRect(lx1, en_box.top(), lx2 - lx1, en_box.height())
+        en_box = self._compute_en_sample_local_rect()
+        if en_box is not None:
             boxes.append(en_box)
-
-        if (
-            hasattr(self, "hud_cn_label")
-            and self.hud_cn_label.isVisible()
-            and self.hud_cn_label.height() > 2
-            and self.hud_cn_label.text().strip()
-        ):
-            cn_tl = self.hud_cn_label.mapTo(self, QPoint(0, 0))
-            cn_box = QRect(cn_tl, self.hud_cn_label.size())
-            fm = QFontMetricsF(self.hud_cn_label.font())
-            br = fm.boundingRect(
-                QRectF(0, 0, max(40.0, float(cn_box.width())), 400.0),
-                int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter),
-                self.hud_cn_label.text(),
-            )
-            span_w = min(cn_box.width(), max(24, int(round(br.width())) + 28))
-            cx = cn_box.center().x()
-            boxes.append(QRect(cx - span_w // 2, cn_box.top(), span_w, cn_box.height()))
+        cn_box = self._compute_cn_sample_local_rect()
+        if cn_box is not None:
+            boxes.append(cn_box)
 
         if not boxes:
             return fallback
@@ -2765,7 +3061,7 @@ class BilingualSubtitleWindow(QWidget):
             return fallback
         return QRect(x1, y1, x2 - x1, y2 - y1)
 
-    def _sample_underlying_bg_rgb(self) -> Optional[Any]:
+    def _sample_local_rect_grid(self, local_r: QRect) -> Optional[Tuple[Any, Tuple[int, int], float, Tuple[float, float, float]]]:
         if not (self.isVisible() and self._capture_exclusion_applied and sys.platform == "win32"):
             return None
         try:
@@ -2777,16 +3073,29 @@ class BilingualSubtitleWindow(QWidget):
             rh = int(rc.bottom - rc.top)
             if rw <= 40 or rh <= 24:
                 return None
-            local_r = self._compute_text_sample_local_rect()
             sx_scale = rw / max(1, self.width())
             sy_scale = rh / max(1, self.height())
             sx = max(int(rc.left), min(int(rc.right) - 8, int(round(rc.left + local_r.x() * sx_scale))))
             sy = max(int(rc.top), min(int(rc.bottom) - 4, int(round(rc.top + local_r.y() * sy_scale))))
             sw = max(24, min(int(rc.right) - sx, int(round(local_r.width() * sx_scale))))
             sh = max(8, min(int(rc.bottom) - sy, int(round(local_r.height() * sy_scale))))
-            return sample_screen_region_rgb(sx, sy, sw, sh)
+            res = sample_screen_region_rgb(sx, sy, sw, sh, return_grid=True, return_clutter=True)
+            if isinstance(res, tuple):
+                if len(res) == 4:
+                    return res
+                if len(res) == 2:
+                    return res[0], res[1], 0.0, (28.0, 28.0, 28.0)
+            if res is not None:
+                return res, (0, 0), 0.0, (28.0, 28.0, 28.0)
+            return None
         except Exception:
             return None
+
+    def _sample_underlying_bg_rgb(self) -> Optional[Any]:
+        res = self._sample_local_rect_grid(self._compute_text_sample_local_rect())
+        if res is None:
+            return None
+        return res[0]
 
     def _sample_underlying_bg_luma(self) -> Optional[float]:
         samples = self._sample_underlying_bg_rgb()
@@ -2800,31 +3109,156 @@ class BilingualSubtitleWindow(QWidget):
         lumas = sorted(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in samples)
         return float(lumas[len(lumas) // 2]) if lumas else None
 
+    @staticmethod
+    def _unpack_grid_res(res: Optional[Tuple[Any, ...]]) -> Optional[Tuple[Any, Tuple[int, int], float, Tuple[float, float, float]]]:
+        if res is None:
+            return None
+        if len(res) == 4:
+            return res[0], res[1], float(res[2]), res[3]
+        if len(res) == 2:
+            samples = res[0]
+            if _np is not None and hasattr(samples, "shape") and samples.size > 0:
+                med = _np.median(samples.reshape(-1, 3), axis=0)
+                dom = (float(med[0]), float(med[1]), float(med[2]))
+            else:
+                dom = (28.0, 28.0, 28.0)
+            return res[0], res[1], 0.0, dom
+        return None
+
     def _sample_and_apply_backdrop(self, force_repaint: bool = True):
         if not self._is_adaptive_contrast_active():
             return
-        rgb_samples = self._sample_underlying_bg_rgb()
-        if rgb_samples is None:
-            return
-        alpha = max(0.0, min(1.0, float(self._bg_opacity_pct) / 100.0))
-        hud_rgb = (249.0, 248.0, 246.0) if self._hud_theme == "light" else (28.0, 28.0, 28.0)
-        nxt_fg, nxt_halo = analyze_backdrop_contrast(
-            rgb_samples,
-            hud_rgb,
-            alpha,
-            prev_fg_is_light=self._auto_fg_is_light,
-            prev_halo_strength=self._auto_halo_strength,
+        # 自动模式下背景采样始终以 0% 透视底层真实画面为准，不受整体不透明度滑块干扰
+        alpha = 0.0
+        hud_rgb = (249.0, 248.0, 246.0)
+
+        en_rect = self._compute_en_sample_local_rect()
+        cn_rect = self._compute_cn_sample_local_rect()
+
+        en_res = self._unpack_grid_res(self._sample_local_rect_grid(en_rect)) if en_rect is not None else None
+        cn_res = self._unpack_grid_res(self._sample_local_rect_grid(cn_rect)) if cn_rect is not None else None
+
+        max_clutter = 0.0
+        dom_candidates: List[Tuple[float, float, float]] = []
+
+        if en_res is None and cn_res is None:
+            rgb_samples = self._sample_underlying_bg_rgb()
+            if rgb_samples is None:
+                return
+            nxt_en_fg, nxt_en_halo = analyze_backdrop_contrast(
+                rgb_samples,
+                hud_rgb,
+                alpha,
+                prev_fg_is_light=self._auto_fg_is_light,
+                prev_halo_strength=self._auto_halo_strength,
+            )
+            nxt_cn_fg, nxt_cn_halo = nxt_en_fg, nxt_en_halo
+            if _np is not None and hasattr(rgb_samples, "shape") and rgb_samples.size > 0:
+                med = _np.median(rgb_samples.reshape(-1, 3), axis=0)
+                dom_candidates.append((float(med[0]), float(med[1]), float(med[2])))
+        else:
+            if en_res is not None:
+                en_samples, en_grid, en_clutter, en_dom = en_res
+                nxt_en_fg, nxt_en_halo = analyze_backdrop_contrast(
+                    en_samples,
+                    hud_rgb,
+                    alpha,
+                    prev_fg_is_light=self._auto_en_fg_is_light if self._auto_en_fg_is_light is not None else self._auto_fg_is_light,
+                    prev_halo_strength=self._auto_en_halo_strength,
+                    grid_shape=en_grid if en_grid[0] >= 2 and en_grid[1] >= 6 else None,
+                )
+                max_clutter = max(max_clutter, float(en_clutter))
+                dom_candidates.append(en_dom)
+            else:
+                nxt_en_fg, nxt_en_halo = None, None
+
+            if cn_res is not None:
+                cn_samples, cn_grid, cn_clutter, cn_dom = cn_res
+                nxt_cn_fg, nxt_cn_halo = analyze_backdrop_contrast(
+                    cn_samples,
+                    hud_rgb,
+                    alpha,
+                    prev_fg_is_light=self._auto_cn_fg_is_light if self._auto_cn_fg_is_light is not None else self._auto_fg_is_light,
+                    prev_halo_strength=self._auto_cn_halo_strength,
+                    grid_shape=cn_grid if cn_grid[0] >= 2 and cn_grid[1] >= 6 else None,
+                )
+                max_clutter = max(max_clutter, float(cn_clutter))
+                dom_candidates.append(cn_dom)
+            else:
+                nxt_cn_fg, nxt_cn_halo = nxt_en_fg, nxt_en_halo
+
+            if nxt_en_fg is None:
+                nxt_en_fg, nxt_en_halo = nxt_cn_fg, nxt_cn_halo
+
+        # 合并底层主底色（优先取亮面或两行均值，避免局部暗图把白底幻灯片误判为深色电影）
+        if dom_candidates:
+            dom_rgb = max(
+                dom_candidates,
+                key=lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2],
+            )
+        else:
+            dom_rgb = (242.0, 241.0, 238.0) if self._hud_theme == "light" else (28.0, 28.0, 28.0)
+
+        max_halo = max(float(nxt_en_halo or 0.0), float(nxt_cn_halo or 0.0))
+        has_active_text = bool(self._active_en or self._active_cn)
+        need_plate, plate_is_dark = compute_adaptive_plate_state(
+            max_clutter,
+            max_halo,
+            dom_rgb,
+            self._hud_theme,
+            self._bg_opacity_pct,
+            prev_plate_active=self._auto_plate_active,
+            has_active_text=has_active_text,
         )
-        halo_changed = (
-            abs(nxt_halo - self._auto_halo_strength) >= 0.04
-            or (nxt_halo > 0.02) != (self._auto_halo_strength > 0.02)
+        now_ts = time.monotonic()
+        if need_plate:
+            self._auto_plate_hold_until = now_ts + 0.65
+        elif self._auto_plate_active and has_active_text and now_ts < self._auto_plate_hold_until:
+            need_plate = True
+            plate_is_dark = self._auto_plate_is_dark
+
+        if need_plate:
+            # 激活一体化阶梯 Editorial 托板：彻底告别锯齿描边与模糊雾边，中英统一贴合托板配色
+            nxt_en_fg = bool(plate_is_dark)
+            nxt_cn_fg = bool(plate_is_dark)
+            nxt_en_halo = 0.0
+            nxt_cn_halo = 0.0
+        else:
+            # 干净均匀背景：纯字零描边，保留原生 Editorial 轻盈观感
+            nxt_en_halo = 0.0
+            nxt_cn_halo = 0.0
+
+        prev_en_fg = self._auto_en_fg_is_light if self._auto_en_fg_is_light is not None else self._auto_fg_is_light
+        prev_cn_fg = self._auto_cn_fg_is_light if self._auto_cn_fg_is_light is not None else self._auto_fg_is_light
+        en_halo_changed = (
+            abs(nxt_en_halo - self._auto_en_halo_strength) >= 0.04
+            or (nxt_en_halo > 0.02) != (self._auto_en_halo_strength > 0.02)
         )
-        if nxt_fg != self._auto_fg_is_light or halo_changed:
-            self._auto_fg_is_light = nxt_fg
-            self._auto_halo_strength = nxt_halo
-            use_halo = nxt_halo > 0.02
-            self.hud_en_widget.set_shadow_mode(use_halo, strength=nxt_halo, dark_halo=nxt_fg)
-            self.hud_cn_label.set_transparent_bg(use_halo, strength=nxt_halo, dark_halo=nxt_fg)
+        cn_halo_changed = (
+            abs(nxt_cn_halo - self._auto_cn_halo_strength) >= 0.04
+            or (nxt_cn_halo > 0.02) != (self._auto_cn_halo_strength > 0.02)
+        )
+        plate_changed = (
+            (need_plate != self._auto_plate_active)
+            or (need_plate and plate_is_dark != self._auto_plate_is_dark)
+        )
+        if (
+            nxt_en_fg != prev_en_fg
+            or nxt_cn_fg != prev_cn_fg
+            or en_halo_changed
+            or cn_halo_changed
+            or plate_changed
+        ):
+            self._auto_en_fg_is_light = nxt_en_fg
+            self._auto_en_halo_strength = nxt_en_halo
+            self._auto_cn_fg_is_light = nxt_cn_fg
+            self._auto_cn_halo_strength = nxt_cn_halo
+            self._auto_plate_active = need_plate
+            self._auto_plate_is_dark = plate_is_dark
+            self._auto_fg_is_light = nxt_en_fg if en_res is not None or cn_res is None else nxt_cn_fg
+            self._auto_halo_strength = nxt_en_halo if en_res is not None or cn_res is None else nxt_cn_halo
+            self.hud_en_widget.set_shadow_mode(nxt_en_halo > 0.02, strength=nxt_en_halo, dark_halo=nxt_en_fg)
+            self.hud_cn_label.set_transparent_bg(nxt_cn_halo > 0.02, strength=nxt_cn_halo, dark_halo=nxt_cn_fg)
             self._apply_hud_theme_chrome()
             self._sync_hud_text_palette()
             if force_repaint:
@@ -2842,7 +3276,7 @@ class BilingualSubtitleWindow(QWidget):
 
     def _apply_hud_top_reveal(self):
         a = max(0.0, min(1.0, float(self._hud_top_reveal)))
-        self.hud_top_widget.set_dock_style(a, show_dock=(self._bg_opacity_pct < 28))
+        self.hud_top_widget.set_dock_style(a, show_dock=(self._view_mode == MODE_INPLACE_HUD))
         for btn in (
             self.hud_theme_btn,
             self.hud_pin_btn,
@@ -2978,6 +3412,148 @@ class BilingualSubtitleWindow(QWidget):
                 self._sync_hud_hover_geometry()
                 self._force_hud_full_repaint(flush_dwm=True)
 
+    @staticmethod
+    def _build_fused_stepped_plate_path(
+        line_rects: List[QRectF],
+        bounds: QRectF,
+        radius: float = 5.0,
+    ) -> Optional[QPainterPath]:
+        """
+        将可见的每一行文字矩形紧身外扩并融合为单一无内缝的阶梯 Editorial 轮廓：
+        - 相邻行宽差 < 28px 时对齐宽度避免难看的微弱小台阶；
+        - 长英文 + 短中文呈自然收窄阶梯，最大限度不遮挡底层幻灯片左右侧文字。
+        """
+        valid = [r for r in line_rects if r.width() > 4.0 and r.height() > 2.0]
+        if not valid:
+            return None
+        valid.sort(key=lambda r: r.top())
+
+        min_x = bounds.left() + 4.0
+        max_x = bounds.right() - 4.0
+        min_y = bounds.top() + 2.0
+        max_y = bounds.bottom() - 5.0
+        if max_x <= min_x + 12.0 or max_y <= min_y + 8.0:
+            return None
+
+        padded: List[QRectF] = []
+        for idx, r in enumerate(valid):
+            pad_x = 15.0 if idx < len(valid) - 1 or len(valid) == 1 else 13.0
+            x1 = max(min_x, r.left() - pad_x)
+            x2 = min(max_x, r.right() + pad_x)
+            y1 = max(min_y, r.top() - (6.0 if idx == 0 else 4.0))
+            y2 = min(max_y, r.bottom() + (6.0 if idx == len(valid) - 1 else 5.0))
+            if x2 > x1 + 6.0 and y2 > y1 + 4.0:
+                padded.append(QRectF(x1, y1, x2 - x1, y2 - y1))
+        if not padded:
+            return None
+
+        # 消除相邻行宽度极为接近时的细微锯齿台阶
+        for _ in range(2):
+            for i in range(len(padded) - 1):
+                a, b = padded[i], padded[i + 1]
+                if abs(a.width() - b.width()) < 28.0:
+                    lx = min(a.left(), b.left())
+                    rx = max(a.right(), b.right())
+                    padded[i] = QRectF(lx, a.top(), rx - lx, a.height())
+                    padded[i + 1] = QRectF(lx, b.top(), rx - lx, b.height())
+
+        # 纵向无缝桥接相邻行，确保 QPainterPath.united 形成单一连贯轮廓
+        for i in range(len(padded) - 1):
+            a, b = padded[i], padded[i + 1]
+            if a.bottom() < b.top() + 3.0:
+                bridge_y = min(max_y, b.top() + 3.0)
+                padded[i] = QRectF(a.left(), a.top(), a.width(), max(a.height(), bridge_y - a.top()))
+
+        fused = QPainterPath()
+        fused.addRoundedRect(padded[0], radius, radius)
+        for pr in padded[1:]:
+            sub = QPainterPath()
+            sub.addRoundedRect(pr, radius, radius)
+            fused = fused.united(sub)
+        return fused.simplified()
+
+    @staticmethod
+    def _draw_fused_stepped_plate(
+        painter: QPainter,
+        line_rects: List[QRectF],
+        is_dark: bool,
+        bounds: QRectF,
+        opacity: float = 1.0,
+    ):
+        op = max(0.0, min(1.0, float(opacity)))
+        if op <= 0.02:
+            return
+        path = BilingualSubtitleWindow._build_fused_stepped_plate_path(line_rects, bounds, radius=5.0)
+        if path is None or path.isEmpty():
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # 克制的多层纵向微投影，随整体不透明度二次衰减避免半透时发灰发脏
+        painter.setPen(Qt.PenStyle.NoPen)
+        shadow_scale = op * op
+        shadow_steps = ((4.0, 18), (2.0, 22), (1.0, 24)) if is_dark else ((4.0, 11), (2.0, 15), (1.0, 17))
+        for dy, sa in shadow_steps:
+            a = max(0, min(255, int(round(sa * shadow_scale))))
+            if a <= 0:
+                continue
+            painter.save()
+            painter.translate(0.0, dy)
+            painter.setBrush(QColor(10, 12, 18, a))
+            painter.drawPath(path)
+            painter.restore()
+
+        if is_dark:
+            fill_col = QColor(24, 25, 29, max(0, min(255, int(round(248.0 * op)))))
+            border_col = QColor(255, 255, 255, max(0, min(255, int(round(28.0 * op)))))
+        else:
+            fill_col = QColor(250, 249, 246, max(0, min(255, int(round(252.0 * op)))))
+            border_col = QColor(28, 28, 28, max(0, min(255, int(round(36.0 * op)))))
+        painter.setBrush(QBrush(fill_col))
+        painter.setPen(QPen(border_col, 1.0))
+        painter.drawPath(path)
+        painter.restore()
+
+    def _compute_en_line_plate_rects(self) -> List[QRectF]:
+        if not (hasattr(self, "hud_en_widget") and self.hud_en_widget.isVisible() and self.hud_en_widget.height() > 2):
+            return []
+        tl = self.hud_en_widget.mapTo(self, QPoint(0, 0))
+        ox, oy = float(tl.x()), float(tl.y())
+        items = self.hud_en_widget.get_word_items()
+        if not items:
+            return []
+        lines: List[QRectF] = []
+        for it in items:
+            ir: QRectF = it["rect"]
+            wr = QRectF(ox + ir.left(), oy + ir.top(), ir.width(), ir.height())
+            if lines and abs(wr.top() - lines[-1].top()) < max(4.0, wr.height() * 0.6):
+                lines[-1] = lines[-1].united(wr)
+            else:
+                lines.append(wr)
+        return lines
+
+    def _compute_cn_line_plate_rects(self) -> List[QRectF]:
+        if not (
+            hasattr(self, "hud_cn_label")
+            and self.hud_cn_label.isVisible()
+            and self.hud_cn_label.height() > 2
+            and self.hud_cn_label.text().strip()
+        ):
+            return []
+        tl = self.hud_cn_label.mapTo(self, QPoint(0, 0))
+        cn_w = float(self.hud_cn_label.width())
+        cn_h = float(self.hud_cn_label.height())
+        fm = QFontMetricsF(self.hud_cn_label.font())
+        br = fm.boundingRect(
+            QRectF(0.0, 0.0, max(40.0, cn_w), 400.0),
+            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter),
+            self.hud_cn_label.text(),
+        )
+        span_w = min(cn_w, max(24.0, float(br.width()) + 4.0))
+        span_h = min(cn_h, max(16.0, float(br.height())))
+        cx = float(tl.x()) + cn_w / 2.0
+        cy = float(tl.y()) + cn_h / 2.0
+        return [QRectF(cx - span_w / 2.0, cy - span_h / 2.0, span_w, span_h)]
+
     def paintEvent(self, event):
         clip = event.rect()
         painter = QPainter(self)
@@ -2996,13 +3572,27 @@ class BilingualSubtitleWindow(QWidget):
                 else rect
             )
             if self._view_mode == MODE_INPLACE_HUD:
-                bg_alpha = max(0, min(255, int(round(self._bg_opacity_pct / 100.0 * 255.0))))
-                blend = max(0.0, min(1.0, float(getattr(self, "_hud_theme_blend", 1.0 if self._hud_theme == "light" else 0.0))))
-                # 低透明度区间 (<35%) 随背景同步平滑淡出边框，0% 纯字模式保持完全无框全透明
-                border_alpha = 0 if bg_alpha <= 4 else min(255, int(round(bg_alpha * (255.0 / 90.0))))
-                painter.setPen(QPen(QColor(28, 28, 28, border_alpha), 1.5) if border_alpha > 0 else Qt.PenStyle.NoPen)
-                painter.setBrush(self._lerp_color(QColor(28, 28, 28, bg_alpha), QColor(249, 248, 246, bg_alpha), blend))
-                painter.drawRect(draw_rect)
+                # 彻底取消全宽矩形外框，改由一体化阶梯托板紧贴字幕本身，并与整体不透明度联动
+                show_plate = (
+                    (self._hud_theme in ("dark", "light"))
+                    or bool(getattr(self, "_auto_plate_active", False))
+                )
+                if show_plate:
+                    plate_lines = self._compute_en_line_plate_rects() + self._compute_cn_line_plate_rects()
+                    if plate_lines:
+                        plate_dark = (
+                            (self._hud_theme == "dark")
+                            if self._hud_theme in ("dark", "light")
+                            else bool(getattr(self, "_auto_plate_is_dark", False))
+                        )
+                        plate_op = max(0, min(100, int(self._bg_opacity_pct))) / 100.0
+                        self._draw_fused_stepped_plate(
+                            painter,
+                            plate_lines,
+                            plate_dark,
+                            draw_rect,
+                            opacity=plate_op,
+                        )
             else:
                 painter.setPen(QPen(QColor(LEXICON_THEME["border"]), 1.5))
                 painter.setBrush(QColor(249, 248, 246, 255))
@@ -3251,32 +3841,29 @@ class BilingualSubtitleWindow(QWidget):
 
     def _toggle_hud_theme(self):
         self._hover_hide_timer.stop()
-        next_theme = "light" if self._hud_theme == "dark" else "dark"
-        if next_theme == "light" and self._bg_opacity_pct < 22:
-            self._bg_opacity_pct = 88
-        self.set_hud_theme(next_theme, animate=True)
+        order = HUD_THEME_CHOICES
+        cur = self._hud_theme if self._hud_theme in order else "auto"
+        next_theme = order[(order.index(cur) + 1) % len(order)]
+        self.set_hud_theme(next_theme, animate=False)
         self._save_hud_settings()
 
     def set_hud_theme(self, theme: str, animate: bool = False):
-        if theme not in ("dark", "light"):
+        if theme not in HUD_THEME_CHOICES:
             return
         self._hud_theme = theme
-        if theme == "light" and self._bg_opacity_pct < 22:
-            self._bg_opacity_pct = 88
-        target_blend = 1.0 if theme == "light" else 0.0
-        if animate and self.isVisible() and self._view_mode == MODE_INPLACE_HUD and abs(self._hud_theme_blend - target_blend) > 0.01:
-            self._hud_theme_timer.stop()
-            self._hud_theme_anim_start = self._hud_theme_blend
-            self._hud_theme_anim_target = target_blend
-            self._hud_theme_anim_t0 = time.monotonic()
-            self._apply_hud_theme_chrome()
-            self._hud_theme_timer.start()
-            self._on_hud_theme_anim_tick()
-        else:
-            self._hud_theme_timer.stop()
-            self._hud_theme_blend = target_blend
-            self._apply_hud_appearance(resize_now=False)
-            self._force_hud_full_repaint(flush_dwm=True)
+        self._hud_theme_timer.stop()
+        self._hud_theme_blend = 1.0 if theme == "light" else 0.0
+        if theme != "auto":
+            self._auto_plate_active = False
+            self._auto_plate_hold_until = 0.0
+            self._auto_fg_is_light = None
+            self._auto_en_fg_is_light = None
+            self._auto_cn_fg_is_light = None
+            self._auto_halo_strength = 0.0
+            self._auto_en_halo_strength = 0.0
+            self._auto_cn_halo_strength = 0.0
+        self._apply_hud_appearance(resize_now=False)
+        self._force_hud_full_repaint(flush_dwm=True)
         if self._style_popover is not None:
             self._style_popover.sync_state(self.get_hud_settings())
 
@@ -3295,10 +3882,15 @@ class BilingualSubtitleWindow(QWidget):
 
     def get_hud_settings(self) -> Dict[str, Any]:
         pos_val = [int(self._hud_user_pos.x()), int(self._hud_user_pos.y())] if self._hud_user_pos is not None else None
+        plate_op = max(0, min(100, int(self._bg_opacity_pct)))
+        text_op = max(HUD_MIN_OPACITY_PCT, min(100, int(getattr(self, "_text_opacity_pct", 100))))
         return {
             "font_size_pt": round(float(self._font_size_pt), 1),
             "font_weight": self._font_weight,
-            "bg_opacity_pct": int(self._bg_opacity_pct),
+            "plate_opacity_pct": plate_op,
+            "text_opacity_pct": text_op,
+            "hud_opacity_pct": plate_op,
+            "bg_opacity_pct": plate_op,
             "display_lang": self._display_lang,
             "width_preset": self._width_preset,
             "hud_theme": self._hud_theme,
@@ -3322,16 +3914,47 @@ class BilingualSubtitleWindow(QWidget):
             self._font_size_pt = float(DEFAULT_HUD_SETTINGS["font_size_pt"])
         fw = str(raw.get("font_weight", DEFAULT_HUD_SETTINGS["font_weight"]))
         self._font_weight = fw if fw in HUD_WEIGHT_CHOICES else "normal"
-        try:
-            self._bg_opacity_pct = max(0, min(100, int(raw.get("bg_opacity_pct", DEFAULT_HUD_SETTINGS["bg_opacity_pct"]))))
-        except Exception:
-            self._bg_opacity_pct = int(DEFAULT_HUD_SETTINGS["bg_opacity_pct"])
+
+        # 独立加载底板不透明度与字体不透明度，同时兼容旧版配置平滑迁移
+        migrated_from_legacy_transparent = False
+        if "plate_opacity_pct" in raw or "text_opacity_pct" in raw:
+            try:
+                self._bg_opacity_pct = max(0, min(100, int(raw.get("plate_opacity_pct", 100))))
+            except Exception:
+                self._bg_opacity_pct = 100
+            try:
+                self._text_opacity_pct = max(HUD_MIN_OPACITY_PCT, min(100, int(raw.get("text_opacity_pct", 100))))
+            except Exception:
+                self._text_opacity_pct = 100
+        elif "hud_opacity_pct" in raw:
+            try:
+                v = max(HUD_MIN_OPACITY_PCT, min(100, int(raw["hud_opacity_pct"])))
+            except Exception:
+                v = 100
+            self._bg_opacity_pct = v
+            self._text_opacity_pct = v
+        else:
+            try:
+                old_op = int(raw.get("bg_opacity_pct", 100))
+            except Exception:
+                old_op = 100
+            if old_op < 25:
+                self._bg_opacity_pct = 100
+                self._text_opacity_pct = 100
+                migrated_from_legacy_transparent = True
+            else:
+                self._bg_opacity_pct = max(0, min(100, old_op))
+                self._text_opacity_pct = 100
+
         lang = str(raw.get("display_lang", DEFAULT_HUD_SETTINGS["display_lang"]))
         self._display_lang = lang if lang in ("bilingual", "en_only", "cn_only") else "bilingual"
         wp = str(raw.get("width_preset", DEFAULT_HUD_SETTINGS["width_preset"]))
         self._width_preset = wp if wp in HUD_WIDTH_PRESETS else "medium"
         ht = str(raw.get("hud_theme", DEFAULT_HUD_SETTINGS["hud_theme"]))
-        self._hud_theme = ht if ht in ("dark", "light") else "dark"
+        if migrated_from_legacy_transparent:
+            self._hud_theme = "auto"
+        else:
+            self._hud_theme = ht if ht in HUD_THEME_CHOICES else "auto"
         self._hud_theme_timer.stop()
         self._hud_theme_blend = 1.0 if self._hud_theme == "light" else 0.0
         self._auto_follow = bool(raw.get("auto_follow", True))
@@ -3350,7 +3973,8 @@ class BilingualSubtitleWindow(QWidget):
     def _reset_hud_settings(self):
         self._font_size_pt = float(DEFAULT_HUD_SETTINGS["font_size_pt"])
         self._font_weight = str(DEFAULT_HUD_SETTINGS["font_weight"])
-        self._bg_opacity_pct = int(DEFAULT_HUD_SETTINGS["bg_opacity_pct"])
+        self._bg_opacity_pct = int(DEFAULT_HUD_SETTINGS["plate_opacity_pct"])
+        self._text_opacity_pct = int(DEFAULT_HUD_SETTINGS["text_opacity_pct"])
         self._display_lang = str(DEFAULT_HUD_SETTINGS["display_lang"])
         self._width_preset = str(DEFAULT_HUD_SETTINGS["width_preset"])
         self._hud_theme = str(DEFAULT_HUD_SETTINGS["hud_theme"])
@@ -3367,28 +3991,60 @@ class BilingualSubtitleWindow(QWidget):
             self._style_popover.sync_state(self.get_hud_settings())
 
     def _is_dark_hud_foreground(self) -> bool:
-        """低透明度 (<60%) 下按真实背后画面亮度自动反相；高透明度下遵循墨黑/暖米纸主题。"""
-        if self._bg_opacity_pct < 60 and getattr(self, "_auto_fg_is_light", None) is not None:
-            return bool(self._auto_fg_is_light)
+        """自动模式下按真实背后画面/托板极性反相；锁定墨黑/暖米纸时严格遵循用户所选主题。"""
+        if self._hud_theme == "auto":
+            if getattr(self, "_auto_plate_active", False):
+                return bool(getattr(self, "_auto_plate_is_dark", False))
+            if getattr(self, "_auto_fg_is_light", None) is not None:
+                return bool(self._auto_fg_is_light)
+            return True
         return self._hud_theme == "dark"
 
+    @staticmethod
+    def _rgba_css(col: QColor, alpha: int) -> str:
+        a = max(0, min(255, int(alpha)))
+        return f"rgba({col.red()}, {col.green()}, {col.blue()}, {a})"
+
     def _sync_hud_text_palette(self):
-        if self._bg_opacity_pct < 60 and getattr(self, "_auto_fg_is_light", None) is not None:
-            blend = 0.0 if self._auto_fg_is_light else 1.0
+        if self._hud_theme == "auto":
+            if getattr(self, "_auto_plate_active", False):
+                en_is_light = bool(getattr(self, "_auto_plate_is_dark", False))
+                cn_is_light = en_is_light
+            else:
+                en_auto = getattr(self, "_auto_en_fg_is_light", None)
+                if en_auto is None:
+                    en_auto = getattr(self, "_auto_fg_is_light", None)
+                cn_auto = getattr(self, "_auto_cn_fg_is_light", None)
+                if cn_auto is None:
+                    cn_auto = en_auto
+                en_is_light = True if en_auto is None else bool(en_auto)
+                cn_is_light = True if cn_auto is None else bool(cn_auto)
         else:
-            blend = max(0.0, min(1.0, float(getattr(self, "_hud_theme_blend", 0.0))))
+            en_is_light = (self._hud_theme == "dark")
+            cn_is_light = en_is_light
+
+        en_blend = 0.0 if en_is_light else 1.0
+        cn_blend = 0.0 if cn_is_light else 1.0
+        text_op = max(HUD_MIN_OPACITY_PCT, min(100, int(getattr(self, "_text_opacity_pct", 100)))) / 100.0
+        text_alpha = max(1, min(255, int(round(255.0 * text_op))))
+
         want_idle = getattr(self, "_hud_idle_palette", not bool(self._active_en))
-        low_op = (self._bg_opacity_pct <= 50)
-        en_dark = QColor(("#B4B8C0" if low_op else "#9CA3AF") if want_idle else "#FAF9F6")
-        en_light = QColor("#6B7280" if want_idle else "#111111")
-        en_col = self._lerp_color(en_dark, en_light, blend).name()
-        hover_col = self._lerp_color(QColor("#FAF9F6"), QColor("#111111"), blend).name()
-        cn_dark = QColor("#E4E2DC" if low_op else "#D8D6D0")
-        cn_light = QColor("#23262D" if low_op else "#3A3D45")
-        cn_col = self._lerp_color(cn_dark, cn_light, blend).name()
-        ul_col = self._lerp_color(QColor("#C89EA3"), QColor(LEXICON_THEME["mauve"]), blend).name()
-        self.hud_en_widget.set_palette_colors(en_col, hover_col, "rgba(129, 109, 112, 255)")
-        self.hud_en_widget.set_underline_color(ul_col)
+        en_dark = QColor("#B4B8C0" if want_idle else "#FAF9F6")
+        en_light = QColor("#6B7280" if want_idle else "#141518")
+        en_qcol = self._lerp_color(en_dark, en_light, en_blend)
+        hover_qcol = self._lerp_color(QColor("#FAF9F6"), QColor("#141518"), en_blend)
+        cn_dark = QColor("#DCDAD4")
+        cn_light = QColor("#383C44")
+        cn_qcol = self._lerp_color(cn_dark, cn_light, cn_blend)
+        ul_qcol = self._lerp_color(QColor("#C89EA3"), QColor(LEXICON_THEME["mauve"]), en_blend)
+
+        en_col_str = self._rgba_css(en_qcol, text_alpha)
+        hover_col_str = self._rgba_css(hover_qcol, min(255, max(text_alpha, int(round(255.0 * min(1.0, text_op + 0.15))))))
+        cn_col_str = self._rgba_css(cn_qcol, text_alpha)
+        ul_col_str = self._rgba_css(ul_qcol, text_alpha)
+
+        self.hud_en_widget.set_palette_colors(en_col_str, hover_col_str, "rgba(129, 109, 112, 255)")
+        self.hud_en_widget.set_underline_color(ul_col_str)
         cn_px = max(11, int(round(self._font_size_pt * 1.125)))
         if self._display_lang == "cn_only":
             cn_px += 2
@@ -3408,17 +4064,24 @@ class BilingualSubtitleWindow(QWidget):
             cn_f.setPixelSize(cn_px)
             cn_css = "font-weight: 400;"
         self.hud_cn_label.setFont(cn_f)
-        self.hud_cn_label.set_text_color(cn_col)
+        self.hud_cn_label.set_text_color(cn_col_str)
         self.hud_cn_label.setStyleSheet(
-            f"color: {cn_col}; font-size: {cn_px}px; {cn_css} background: transparent; border: none;"
+            f"color: {cn_col_str}; font-size: {cn_px}px; {cn_css} background: transparent; border: none;"
         )
 
     def _apply_hud_theme_chrome(self):
-        dark_fg = self._is_dark_hud_foreground() or (self._bg_opacity_pct < 28)
-        is_paper = (self._hud_theme == "light")
+        # 悬停控制条始终带有紧凑暗色衬底（_HudTopBar dock），按键固定采用高对比亮色确保任何背景下清晰可点
+        dark_fg = True
         if hasattr(self, "hud_theme_btn"):
-            self.hud_theme_btn.set_kind("moon" if is_paper else "sun")
-            self.hud_theme_btn.setToolTip("切换墨黑背景" if is_paper else "切换暖米纸背景")
+            if self._hud_theme == "auto":
+                self.hud_theme_btn.set_kind("auto_theme")
+                self.hud_theme_btn.setToolTip("当前：自动色彩（点击切换墨黑）")
+            elif self._hud_theme == "dark":
+                self.hud_theme_btn.set_kind("moon")
+                self.hud_theme_btn.setToolTip("当前：墨黑条（点击切换暖米纸）")
+            else:
+                self.hud_theme_btn.set_kind("sun")
+                self.hud_theme_btn.setToolTip("当前：暖米纸卡（点击切换自动）")
 
         if dark_fg:
             icon_idle = "#D1D5DB"
@@ -3500,14 +4163,21 @@ class BilingualSubtitleWindow(QWidget):
     def _update_hud_readability_halo(self):
         self._sync_proximity_watcher()
         if self._is_adaptive_contrast_active():
-            s = float(getattr(self, "_auto_halo_strength", 0.0))
-            use_halo = s > 0.02
-            dark_halo = self._is_dark_hud_foreground()
-            self.hud_en_widget.set_shadow_mode(use_halo, strength=s, dark_halo=dark_halo)
-            self.hud_cn_label.set_transparent_bg(use_halo, strength=s, dark_halo=dark_halo)
+            en_s = float(getattr(self, "_auto_en_halo_strength", self._auto_halo_strength))
+            cn_s = float(getattr(self, "_auto_cn_halo_strength", self._auto_halo_strength))
+            en_fg = getattr(self, "_auto_en_fg_is_light", None)
+            cn_fg = getattr(self, "_auto_cn_fg_is_light", None)
+            en_dark = bool(en_fg) if en_fg is not None else self._is_dark_hud_foreground()
+            cn_dark = bool(cn_fg) if cn_fg is not None else self._is_dark_hud_foreground()
+            self.hud_en_widget.set_shadow_mode(en_s > 0.02, strength=en_s, dark_halo=en_dark)
+            self.hud_cn_label.set_transparent_bg(cn_s > 0.02, strength=cn_s, dark_halo=cn_dark)
             self._sample_and_apply_backdrop(force_repaint=False)
         else:
             self._auto_halo_strength = 0.0
+            self._auto_en_halo_strength = 0.0
+            self._auto_cn_halo_strength = 0.0
+            self._auto_plate_active = False
+            self._auto_plate_hold_until = 0.0
             self.hud_en_widget.set_shadow_mode(False, strength=0.0, dark_halo=True)
             self.hud_cn_label.set_transparent_bg(False, strength=0.0, dark_halo=True)
         self._apply_hud_top_reveal()
@@ -3567,6 +4237,11 @@ class BilingualSubtitleWindow(QWidget):
         self._sync_hud_text_palette()
         self._force_hud_full_repaint(flush_dwm=True)
 
+    def set_hud_text_opacity(self, pct: int):
+        self._text_opacity_pct = max(HUD_MIN_OPACITY_PCT, min(100, int(pct)))
+        self._sync_hud_text_palette()
+        self._force_hud_full_repaint(flush_dwm=True)
+
     def set_hud_display_lang(self, lang: str):
         if lang not in ("bilingual", "en_only", "cn_only"):
             return
@@ -3613,6 +4288,7 @@ class BilingualSubtitleWindow(QWidget):
             self._style_popover.font_size_changed.connect(self.set_hud_font_size)
             self._style_popover.font_weight_changed.connect(self.set_hud_font_weight)
             self._style_popover.bg_opacity_changed.connect(self.set_hud_bg_opacity)
+            self._style_popover.text_opacity_changed.connect(self.set_hud_text_opacity)
             self._style_popover.display_lang_changed.connect(self.set_hud_display_lang)
             self._style_popover.width_preset_changed.connect(self.set_hud_width_preset)
             self._style_popover.hud_theme_changed.connect(self._on_popover_theme_changed)
@@ -3636,7 +4312,7 @@ class BilingualSubtitleWindow(QWidget):
         self._style_popover.raise_()
 
     def _update_pin_indicator(self):
-        dark_fg = self._is_dark_hud_foreground()
+        dark_fg = True
         active_col = "#F9F8F6" if dark_fg else "#1C1C1C"
         active_hover = "#D8C3C6" if dark_fg else LEXICON_THEME["mauve"]
         muted_col = "#9CA3AF"
@@ -3657,7 +4333,7 @@ class BilingualSubtitleWindow(QWidget):
     def _toggle_auto_pause(self):
         self._auto_pause = not self._auto_pause
         tip = "查词自动暂停视频：已开启" if self._auto_pause else "查词自动暂停视频：已关闭"
-        dark_fg = self._is_dark_hud_foreground()
+        dark_fg = True
         active_col = "#F9F8F6" if dark_fg else "#1C1C1C"
         active_hover = "#D8C3C6" if dark_fg else LEXICON_THEME["mauve"]
         muted_col = "#9CA3AF"
@@ -4271,6 +4947,9 @@ class BilingualSubtitleWindow(QWidget):
             self._follow_player_box(tuple(player_box))
         elif self._view_mode == MODE_INPLACE_HUD and not self._dragging and not self._resizing:
             self._sync_hud_hover_geometry()
+
+        if self.isVisible() and self._is_adaptive_contrast_active():
+            self._sample_and_apply_backdrop(force_repaint=False)
 
         top_vis_after = self.hud_top_widget.isVisible()
         cur_hud_snap = (

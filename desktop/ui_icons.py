@@ -214,6 +214,20 @@ def draw_vector_icon(
         crescent = outer.subtracted(cut)
         painter.drawPath(crescent)
 
+    elif kind == "auto_theme":
+        # 自动自适应色彩图标（1.15px 极简半填充对比圆）
+        r = 4.5
+        painter.drawEllipse(QPointF(cx, cy), r, r)
+        half = QPainterPath()
+        half.moveTo(cx, cy - r)
+        half.arcTo(QRectF(cx - r, cy - r, 2 * r, 2 * r), 90.0, 180.0)
+        half.closeSubpath()
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(color))
+        painter.drawPath(half)
+        painter.restore()
+
     painter.restore()
 
 
