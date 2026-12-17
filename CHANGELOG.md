@@ -1,5 +1,19 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.5 (2026-12-17)
+
+> **YouTube 外挂字幕亚秒级零滞后锁相与暂停同步专项修复**：彻底消除词级时间轴均分偏差、UIA 轮询与首帧渲染拖滞造成的 ~0.5 秒延迟，解决短暂停污染播放倍速、暂停锁停迟滞及控制栏自动隐藏误停等边缘同步问题。
+
+- **YouTube `json3` 词级毫秒时间戳直通与子句精准切分（[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)）**：
+  - `YouTubeTranscriptLoader.fetch_youtube_transcript` 改为优先拉取 `json3` 格式字幕轨，`_parse_caption_payload` 逐字提取 `tOffsetMs` 生成逐词精确时间戳（`word_timings`）；
+  - 在 `_split_item_by_sentences` 与 `merge_raw_segments` 中按实际词时间戳边界切分多句并保留逐词时间锚点，彻底消除尾部静音按词数均分引起的 0.4–0.6s 切换滞后；同步将 `find_segment_index_at_time` 前瞻引导优化为 `+0.28s`。
+- **UIA 时钟相位补偿、暂停/恢复防漂移与控制栏隐藏免误锁（[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)）**：
+  - 将浏览器 UIA 轮询间隔收紧至 `0.14s`（DOM 节点重扫冷却调整为 `1800` 周期防每 40 秒 480ms 卡顿），补全中文播放键正则 `^(?:Play|播放|继续播放)(?:\s*\([kK]\))?$` 识别 `"播放 (k)"`，并在 `_sync_clock_from_uia` 引入 `query_dur` 查询耗时半周期补偿与整数秒有效窗口保护；
+  - 检测到 `uia_paused=True` 时零等待立即锁停（消除旧版 `0.35s` 延迟引发的每轮超前漂移），将暂停/恢复及首步跳变与倍速采样彻底隔离防止短暂停把 `1.0x` 污染为慢速，并在恢复后首个快速整数跳变触发 `_resync_on_next_uia_step` 精确回校相位；
+  - 严格遵守仅在显式 `uia_paused=True` 时停表的原则，确保鼠标静止后 YouTube 隐藏控制栏导致 UIA 秒数冻结期间，本地 80ms 时钟仍持续平滑推进绝不误锁。
+- **切句首帧异步背景采样零阻塞渲染（[`desktop/subtitle_window.py`](desktop/subtitle_window.py)）**：
+  - 将 `BilingualSubtitleWindow.update_subtitle_data` 中的 `_sample_and_apply_backdrop` 剥离至 `0ms` 单次异步定时器 `_deferred_backdrop_timer`，确保新句文字先立刻绘制上屏再后台采底色，消除切句首帧 BitBlt 采样卡顿。
+
 ## v2.4.4 (2026-12-15)
 
 > **一体化阶梯 Editorial 字幕托板、三态色彩与独立双滑块不透明度**：彻底解决低透明字幕压在 PPT 原文或「暗图 + 白底」混合画面上时的叠字碰撞与对比度失衡，告别全宽巨型外框与粗糙描边，升级为紧贴字宽的一体化阶梯托板、三态色彩控制及底板/字体独立透明度调节。

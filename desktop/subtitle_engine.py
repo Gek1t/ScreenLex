@@ -242,11 +242,19 @@ def _has_clause_break_punct(tok: str) -> bool:
     return bool(core) and (core.endswith(_CLAUSE_BREAK_PUNCT) or core.endswith("--"))
 
 
-def _split_item_by_sentences(text: str, start_t: float, end_t: float) -> List[Tuple[str, float, float]]:
-    """若单条字幕内包含多句句末标点（'.?!'），按句子边界切分并按词数比例插值起止时间。"""
+def _split_item_by_sentences(
+    text: str,
+    start_t: float,
+    end_t: float,
+    word_timings: Optional[List[Tuple[str, float]]] = None,
+) -> List[Tuple[str, float, float, Optional[List[Tuple[str, float]]]]]:
+    """若单条字幕内包含多句句末标点（'.?!'），按句子边界切分并优先保留词级毫秒时间戳。"""
     toks = [t for t in (text or "").split() if t]
     if not toks:
         return []
+    wt_list: Optional[List[Tuple[str, float]]] = (
+        list(word_timings) if (word_timings and len(word_timings) == len(toks)) else None
+    )
     slices: List[List[str]] = []
     cur: List[str] = []
     for tok in toks:
@@ -266,18 +274,29 @@ def _split_item_by_sentences(text: str, start_t: float, end_t: float) -> List[Tu
         else:
             slices.append(cur)
     if len(slices) <= 1:
-        return [(" ".join(toks), start_t, max(start_t + 0.4, end_t))]
+        return [(" ".join(toks), start_t, max(start_t + 0.4, end_t), wt_list)]
 
     total_w = max(1, sum(len(s) for s in slices))
     span = (end_t - start_t) if end_t > start_t else (0.6 * len(slices))
     total_dur = max(0.25, span)
-    out: List[Tuple[str, float, float]] = []
+    out: List[Tuple[str, float, float, Optional[List[Tuple[str, float]]]]] = []
     acc_w = 0
-    for sl in slices:
-        s_s = start_t + total_dur * (acc_w / total_w)
-        acc_w += len(sl)
-        s_e = start_t + total_dur * (acc_w / total_w)
-        out.append((" ".join(sl), s_s, max(s_s + 0.15, min(start_t + total_dur, s_e))))
+    for idx_s, sl in enumerate(slices):
+        sl_len = len(sl)
+        if wt_list is not None:
+            sl_wt = wt_list[acc_w : acc_w + sl_len]
+            s_s = max(start_t, sl_wt[0][1])
+            if acc_w + sl_len < len(wt_list):
+                s_e = max(s_s + 0.15, wt_list[acc_w + sl_len][1])
+            else:
+                s_e = max(s_s + 0.15, end_t)
+            acc_w += sl_len
+            out.append((" ".join(sl), s_s, s_e, sl_wt))
+        else:
+            s_s = start_t + total_dur * (acc_w / total_w)
+            acc_w += sl_len
+            s_e = start_t + total_dur * (acc_w / total_w)
+            out.append((" ".join(sl), s_s, max(s_s + 0.15, min(start_t + total_dur, s_e)), None))
     return out
 
 
@@ -1396,13 +1415,47 @@ class YouTubeTranscriptLoader:
             data = json.loads(text)
             for ev in data.get("events", []):
                 segs = ev.get("segs") or []
-                phrase = "".join(s.get("utf8", "") for s in segs)
-                phrase = html.unescape(re.sub(r"\s+", " ", phrase)).strip()
-                if not phrase or (phrase.startswith("[") and phrase.endswith("]")):
-                    continue
                 start_sec = float(ev.get("tStartMs", 0)) / 1000.0
                 dur_sec = float(ev.get("dDurationMs", 2000)) / 1000.0
-                items.append({"start": start_sec, "duration": dur_sec, "en": phrase})
+                raw_chars: List[str] = []
+                char_times: List[float] = []
+                has_offsets = False
+                for s in segs:
+                    u = html.unescape(str(s.get("utf8", "")).replace("\r", " ").replace("\n", " "))
+                    if not u:
+                        continue
+                    off_ms = float(s.get("tOffsetMs", 0) or 0)
+                    if off_ms > 0.0:
+                        has_offsets = True
+                    wt = start_sec + max(0.0, off_ms / 1000.0)
+                    for ch in u:
+                        if ch.isspace():
+                            if raw_chars and raw_chars[-1] != " ":
+                                raw_chars.append(" ")
+                                char_times.append(wt)
+                        else:
+                            raw_chars.append(ch)
+                            char_times.append(wt)
+                while raw_chars and raw_chars[0] == " ":
+                    raw_chars.pop(0)
+                    char_times.pop(0)
+                while raw_chars and raw_chars[-1] == " ":
+                    raw_chars.pop()
+                    char_times.pop()
+                phrase = "".join(raw_chars)
+                if not phrase or (phrase.startswith("[") and phrase.endswith("]")):
+                    continue
+                item_dict: Dict[str, Any] = {"start": start_sec, "duration": dur_sec, "en": phrase}
+                if has_offsets:
+                    w_timings: List[Tuple[str, float]] = []
+                    prev_wt = start_sec
+                    for m in re.finditer(r"\S+", phrase):
+                        wt_val = max(prev_wt, char_times[m.start()])
+                        prev_wt = wt_val
+                        w_timings.append((m.group(0), wt_val))
+                    if w_timings:
+                        item_dict["word_timings"] = w_timings
+                items.append(item_dict)
         else:
             import xml.etree.ElementTree as ET
             root = ET.fromstring(text)
@@ -1452,8 +1505,8 @@ class YouTubeTranscriptLoader:
                     }
                 )
 
-        # 预处理：拆开单条字幕内的多句文本并校正前后重叠时间
-        sub_items: List[Tuple[str, float, float]] = []
+        # 预处理：拆开单条字幕内的多句文本并校正前后重叠时间（优先透传 json3 词级毫秒时间戳）
+        sub_items: List[Tuple[str, float, float, Optional[List[Tuple[str, float]]]]] = []
         clean_items = [it for it in raw_items if it.get("en", "").strip()]
         n_raw = len(clean_items)
         for i, item in enumerate(clean_items):
@@ -1466,10 +1519,10 @@ class YouTubeTranscriptLoader:
                 eff_end = min(raw_end, max(s_t + 0.6, next_s)) if next_s > s_t else raw_end
             else:
                 eff_end = raw_end
-            sub_items.extend(_split_item_by_sentences(seg_text, s_t, eff_end))
+            sub_items.extend(_split_item_by_sentences(seg_text, s_t, eff_end, item.get("word_timings")))
 
         n_sub = len(sub_items)
-        for i, (sub_txt, s_t, e_t) in enumerate(sub_items):
+        for i, (sub_txt, s_t, e_t, sub_wt) in enumerate(sub_items):
             if buf_toks:
                 prev_end = buf_toks[-1][2]
                 gap = s_t - prev_end
@@ -1482,10 +1535,22 @@ class YouTubeTranscriptLoader:
                 continue
             dur = max(0.4, e_t - s_t)
             nw = len(words)
-            for j, w in enumerate(words):
-                ws = s_t + dur * (j / nw)
-                we = s_t + dur * ((j + 1) / nw)
-                buf_toks.append((w, ws, we))
+            if sub_wt and len(sub_wt) == nw:
+                prev_ws = s_t
+                clamped_starts: List[float] = []
+                for _, wt_raw in sub_wt:
+                    ws = max(prev_ws, min(max(prev_ws, e_t - 0.04), float(wt_raw)))
+                    clamped_starts.append(ws)
+                    prev_ws = ws
+                for j, w in enumerate(words):
+                    ws = clamped_starts[j]
+                    we = clamped_starts[j + 1] if (j + 1 < nw and clamped_starts[j + 1] > ws) else max(ws + 0.08, e_t if j == nw - 1 else ws + 0.12)
+                    buf_toks.append((w, ws, we))
+            else:
+                for j, w in enumerate(words):
+                    ws = s_t + dur * (j / nw)
+                    we = s_t + dur * ((j + 1) / nw)
+                    buf_toks.append((w, ws, we))
 
             while buf_toks:
                 last_tok = buf_toks[-1][0]
@@ -1588,15 +1653,16 @@ class YouTubeTranscriptLoader:
         sep = "&" if "?" in base_url else "?"
         json3_url = base_url + (f"{sep}fmt=json3" if "fmt=" not in base_url else "")
         raw_items: List[Dict[str, Any]] = []
+        # 优先拉取 json3（含精确词级 tOffsetMs 毫秒时间戳），失败时回退标准 XML
         try:
             raw_bytes = cls._urlopen_prefer_system(
-                urllib.request.Request(base_url, headers={"User-Agent": req_ua}),
+                urllib.request.Request(json3_url, headers={"User-Agent": req_ua}),
                 timeout=timeout,
             )
             raw_items = cls._parse_caption_payload(raw_bytes)
         except Exception:
             raw_bytes = cls._urlopen_prefer_system(
-                urllib.request.Request(json3_url, headers={"User-Agent": req_ua}),
+                urllib.request.Request(base_url, headers={"User-Agent": req_ua}),
                 timeout=timeout,
             )
             raw_items = cls._parse_caption_payload(raw_bytes)
@@ -1614,7 +1680,7 @@ class YouTubeTranscriptLoader:
         """根据当前播放时间（秒）定位应展示的字幕段索引；若处于长片头静默期返回 -1。"""
         if not transcript:
             return -1
-        lead_sec = current_sec + 0.15
+        lead_sec = current_sec + 0.28
         first_start = float(transcript[0].get("start", 0.0))
         if first_start <= 1.5:
             if lead_sec < 0:
@@ -2562,7 +2628,7 @@ while ($true) {
         $h = [long]$parts[0]
         $force = ($parts.Count -gt 1 -and $parts[1] -eq '1')
         $ent = $cache[$h]
-        if ($force -or (-not $ent) -or ($ent.Tick -ge 180)) {
+        if ($force -or (-not $ent) -or ($ent.Tick -ge 1800)) {
             $ent = Find-BrowserNodes $h
             if ($ent) { $cache[$h] = $ent }
         }
@@ -2643,7 +2709,7 @@ while ($true) {
                 $btns = $ent.Player.FindAll($T_DESC, $C_BTN)
                 foreach ($b in $btns) {
                     $bn = [string]$b.Current.Name
-                    if ($bn -match '^(?:Play(?:\s*\(k\))?|播放|继续播放)$') {
+                    if ($bn -match '^(?:Play|播放|继续播放)(?:\s*\([kK]\))?$') {
                         $isPaused = $true
                         break
                     }
@@ -2905,6 +2971,7 @@ class LiveSubtitleEngine(QObject):
         self._uia_last_step_ts: float = 0.0
         self._uia_step_dts: List[float] = []
         self._uia_back_cand: Tuple[float, int] = (-1.0, 0)
+        self._resync_on_next_uia_step: bool = False
         self._latest_uia_sec: Optional[float] = None
         self._ocr_back_cand: Tuple[int, int] = (-1, 0)
         self._last_bilibili_login_hint_vid: str = ""
@@ -3229,6 +3296,7 @@ class LiveSubtitleEngine(QObject):
         self._playback_sec = 0.0
         self._playback_rate = 1.0
         self._playback_playing = False
+        self._resync_on_next_uia_step = False
         self._last_native_box = None
         self._last_native_phys_box = None
         self._last_ocr_had_text = False
@@ -3271,6 +3339,7 @@ class LiveSubtitleEngine(QObject):
             self._uia_last_step_ts = 0.0
             self._uia_step_dts.clear()
             self._uia_back_cand = (-1.0, 0)
+            self._resync_on_next_uia_step = False
             self._ocr_back_cand = (-1, 0)
             self._playback_rate = 1.0
             sid = self._session_id
@@ -3319,6 +3388,7 @@ class LiveSubtitleEngine(QObject):
                     self._uia_last_step_ts = 0.0
                     self._uia_step_dts.clear()
                     self._uia_back_cand = (-1.0, 0)
+                    self._resync_on_next_uia_step = False
                     self._ocr_back_cand = (-1, 0)
                     self._playback_playing = True
                     self._last_clock_tick_ts = time.perf_counter()
@@ -3440,6 +3510,7 @@ class LiveSubtitleEngine(QObject):
                     self._uia_last_step_ts = 0.0
                     self._uia_step_dts.clear()
                     self._uia_back_cand = (-1.0, 0)
+                    self._resync_on_next_uia_step = False
                     self._ocr_back_cand = (-1, 0)
                     self._playback_playing = True
                     self._last_clock_tick_ts = time.perf_counter()
@@ -3467,14 +3538,20 @@ class LiveSubtitleEngine(QObject):
         threading.Thread(target=_auto_worker, daemon=True).start()
 
     def _min_keep_sec_for_cur_idx(self) -> Optional[float]:
-        """返回维持当前已进入句不被 find_segment_index_at_time(+0.15s) 误判回退的最小安全播放秒数。"""
+        """返回维持当前已进入句不被 find_segment_index_at_time(+0.28s) 误判回退的最小安全播放秒数。"""
         cur_idx = self._transcript_index
         if 0 <= cur_idx < len(self._transcript_segments):
             cur_start = float(self._transcript_segments[cur_idx].get("start", 0.0))
-            return max(0.0, cur_start - 0.14)
+            return max(0.0, cur_start - 0.27)
         return None
 
-    def _sync_clock_from_uia(self, uia_sec: float, session_id: int, uia_paused: bool = False) -> bool:
+    def _sync_clock_from_uia(
+        self,
+        uia_sec: float,
+        session_id: int,
+        uia_paused: bool = False,
+        query_dur: float = 0.0,
+    ) -> bool:
         """
         根据 UIA Seek slider / 播放器时钟读取的播放秒数进行亚秒级锁相与倍速自适应：
         - 区分整数秒跳变、单帧 UIA 抖动与真实拖拽/暂停，禁止在正常播放、暂停或恢复瞬间引发句子回弹；
@@ -3509,10 +3586,11 @@ class LiveSubtitleEngine(QObject):
             is_seek_fwd = (prev_raw is not None and duia > 3.5)
             is_natural_step = (prev_raw is not None and 0.35 <= duia <= 3.5)
 
-            if not is_natural_step:
-                self._uia_rate_anchor_sec = uia_sec if prev_raw is None else None
-                self._uia_rate_anchor_ts = now if prev_raw is None else 0.0
-                self._uia_last_step_ts = now if prev_raw is None else 0.0
+            if (not is_natural_step) or uia_paused or (not self._playback_playing) or self._resync_on_next_uia_step:
+                # 暂停/恢复后的首个整数跳变绝不计入倍速采样，防止短暂停把 1.0x 污染成 <0.9x 导致持续慢半拍
+                self._uia_rate_anchor_sec = uia_sec if (prev_raw is None or (is_natural_step and not uia_paused)) else None
+                self._uia_rate_anchor_ts = now if (self._uia_rate_anchor_sec is not None) else 0.0
+                self._uia_last_step_ts = now if (self._uia_rate_anchor_sec is not None) else 0.0
                 self._uia_step_dts.clear()
             else:
                 step_dt = (now - self._uia_last_step_ts) if self._uia_last_step_ts > 0.0 else 0.0
@@ -3527,10 +3605,10 @@ class LiveSubtitleEngine(QObject):
                         self._uia_step_dts = self._uia_step_dts[-12:]
                     dt_anchor = now - self._uia_rate_anchor_ts
                     d_anchor = uia_sec - self._uia_rate_anchor_sec
-                    if dt_anchor >= 5.5 and 2.5 <= d_anchor <= 24.0 and len(self._uia_step_dts) >= 3:
+                    if dt_anchor >= 5.0 and 3.0 <= d_anchor <= 24.0 and len(self._uia_step_dts) >= 4:
                         min_sdt = min(self._uia_step_dts)
                         max_sdt = max(self._uia_step_dts)
-                        if max_sdt > min_sdt * 1.85 + 0.30:
+                        if max_sdt > min_sdt * 1.38 + 0.25:
                             # 窗口内存在明显暂停/卡顿抖动，重置锚点避免把 1.0x 误算为慢速
                             self._uia_rate_anchor_sec = uia_sec
                             self._uia_rate_anchor_ts = now
@@ -3539,11 +3617,11 @@ class LiveSubtitleEngine(QObject):
                             meas_rate = d_anchor / dt_anchor
                             if 0.4 <= meas_rate <= 3.2:
                                 snapped = None
-                                if abs(meas_rate - 1.0) <= 0.10:
+                                if abs(meas_rate - 1.0) <= 0.12:
                                     snapped = 1.0
                                 else:
                                     for std in (0.5, 0.75, 1.25, 1.5, 1.75, 2.0):
-                                        if abs(meas_rate - std) <= 0.06:
+                                        if abs(meas_rate - std) <= 0.08:
                                             snapped = std
                                             break
                                 blended = snapped if snapped is not None else (0.50 * self._playback_rate + 0.50 * meas_rate)
@@ -3552,20 +3630,35 @@ class LiveSubtitleEngine(QObject):
                                 self._uia_rate_anchor_ts = now
                                 self._uia_step_dts.clear()
 
+            is_int_clock = abs(uia_sec - round(uia_sec)) < 0.05
+            q_lag = min(0.35, max(0.0, float(query_dur)) * 0.5) if query_dur > 0.05 else 0.0
             half_lag = 0.0
-            if is_natural_step and prev_poll_ts > 0.0:
+            if prev_raw is None:
+                if (not uia_paused) and is_int_clock and uia_sec >= 1.0:
+                    half_lag = 0.25 + q_lag
+            elif (not uia_paused) and is_natural_step and prev_poll_ts > 0.0:
                 poll_dt = max(0.0, now - prev_poll_ts)
-                if abs(uia_sec - round(uia_sec)) < 0.05:
-                    half_lag = min(0.22, poll_dt * 0.42 + 0.02)
+                if is_int_clock:
+                    # 补偿浏览器 timeupdate (~250ms) 向下取整量化 + UIA 轮询半周期 + 慢查询滞后
+                    half_lag = min(0.34, poll_dt * 0.42 + 0.08 * min(1.5, max(0.75, self._playback_rate))) + q_lag
                 else:
-                    half_lag = min(0.12, poll_dt * 0.25)
+                    half_lag = min(0.20, poll_dt * 0.35) + q_lag
 
-            est_sec = uia_sec + min(0.24, half_lag * max(0.75, self._playback_rate * 0.85))
+            est_sec = uia_sec + min(0.55, half_lag)
             target_sec = max(0.0, est_sec + self._manual_time_offset)
             err = target_sec - self._playback_sec
             min_keep = self._min_keep_sec_for_cur_idx()
+            fresh_resync = self._resync_on_next_uia_step and is_natural_step and (query_dur <= 0.15) and (not uia_paused)
+            in_valid_int_window = (
+                is_natural_step
+                and is_int_clock
+                and (not fresh_resync)
+                and (uia_sec + self._manual_time_offset) <= self._playback_sec <= (uia_sec + self._manual_time_offset + 1.05 * max(1.0, self._playback_rate))
+                and err > -0.38
+            )
 
             if prev_raw is None or is_seek_back or is_seek_fwd:
+                self._resync_on_next_uia_step = False
                 if (
                     not is_seek_back
                     and target_sec <= self._playback_sec <= target_sec + (1.10 if prev_raw is None else 1.05)
@@ -3581,11 +3674,14 @@ class LiveSubtitleEngine(QObject):
                     pass
                 else:
                     self._playback_sec = target_sec
-            elif not self._playback_playing:
-                if is_natural_step and min_keep is not None and (target_sec - min_keep) > -2.5:
+            elif (not self._playback_playing) or fresh_resync:
+                keep_tol = -0.85 if fresh_resync else -2.5
+                if is_natural_step and min_keep is not None and (target_sec - min_keep) > keep_tol:
                     self._playback_sec = max(target_sec, min_keep)
                 else:
                     self._playback_sec = target_sec
+                if fresh_resync:
+                    self._resync_on_next_uia_step = False
             elif err >= 1.1:
                 self._playback_sec = target_sec
             elif err <= -1.25:
@@ -3594,17 +3690,20 @@ class LiveSubtitleEngine(QObject):
                 else:
                     self._playback_sec = target_sec
             elif err >= 0.12:
-                self._playback_sec += err * 0.60
-            elif err <= -0.14:
-                # 正常前向播放时若本地时钟略超前整数秒，温和减速收敛，严禁倒退越过已进入的当前句起点
-                next_sec = self._playback_sec + err * 0.30
+                self._playback_sec = target_sec if err >= 0.35 else (self._playback_sec + err * 0.85)
+            elif (not in_valid_int_window) and query_dur <= 0.12 and err <= (-0.30 if (is_natural_step and is_int_clock) else -0.18):
+                # 仅屏蔽轻微抖动；若存在 >=0.38s 的暂停超前漂移则立即温和收敛拉回
+                pull_gain = 0.55 if err <= -0.38 else 0.30
+                next_sec = self._playback_sec + err * pull_gain
                 if min_keep is not None and (self._playback_sec >= min_keep - 0.02 or is_natural_step):
                     next_sec = max(next_sec, min_keep)
                 self._playback_sec = next_sec
 
             self._last_uia_raw_sec = uia_sec
             self._last_uia_change_ts = now
-            self._playback_playing = True
+            self._playback_playing = not uia_paused
+            if uia_paused:
+                self._resync_on_next_uia_step = True
             self._ocr_back_cand = (-1, 0)
             self._last_clock_tick_ts = time.perf_counter()
 
@@ -3626,20 +3725,25 @@ class LiveSubtitleEngine(QObject):
                 changed = True
         else:
             self._uia_back_cand = (-1.0, 0)
-            pause_wait = max(1.65, min(3.2, 1.65 / max(0.45, self._playback_rate)))
             stalled_dur = (now - self._last_uia_change_ts) if self._last_uia_change_ts > 0.0 else 0.0
             if stalled_dur >= 2.65:
                 self._uia_rate_anchor_sec = None
                 self._uia_rate_anchor_ts = 0.0
+                self._uia_last_step_ts = 0.0
                 self._uia_step_dts.clear()
-            if uia_paused and self._last_uia_change_ts > 0.0 and stalled_dur >= min(pause_wait, 0.35):
+            if uia_paused:
+                # 一旦控件显式呈暂停态立刻锁停，消除等待 0.35s 引发的每轮 +0.35~0.44s 超前漂移
+                self._resync_on_next_uia_step = True
+                self._uia_rate_anchor_sec = None
+                self._uia_rate_anchor_ts = 0.0
+                self._uia_last_step_ts = 0.0
+                self._uia_step_dts.clear()
                 floor_sec = max(0.0, uia_sec + self._manual_time_offset)
-                # 严禁倒退回弹至低于当前 _playback_sec；仅将播放态置为暂停
                 target_sec = max(self._playback_sec, floor_sec)
                 new_idx = YouTubeTranscriptLoader.find_segment_index_at_time(self._transcript_segments, target_sec)
                 if new_idx >= 0 and self._transcript_index >= 0 and new_idx < self._transcript_index:
                     new_idx = self._transcript_index
-                if self._playback_playing or abs(self._playback_sec - target_sec) >= 0.35 or new_idx != self._transcript_index:
+                if self._playback_playing or abs(self._playback_sec - target_sec) >= 0.15 or new_idx != self._transcript_index:
                     self._playback_playing = False
                     self._playback_sec = target_sec
                     self._last_clock_tick_ts = time.perf_counter()
@@ -3648,6 +3752,16 @@ class LiveSubtitleEngine(QObject):
                         if new_idx >= 0:
                             self._ensure_transcript_window_translated(new_idx, session_id, radius_before=2, radius_after=15)
                     changed = True
+            elif (not self._playback_playing) and self._last_uia_change_ts > 0.0:
+                # 暂停恢复瞬间立刻唤醒本地 80ms 时钟，并标记下一个整数秒跳变执行精准相位回校
+                self._playback_playing = True
+                self._resync_on_next_uia_step = True
+                self._uia_rate_anchor_sec = None
+                self._uia_rate_anchor_ts = 0.0
+                self._uia_last_step_ts = 0.0
+                self._uia_step_dts.clear()
+                self._last_clock_tick_ts = time.perf_counter()
+                self._last_uia_change_ts = now
         return changed
 
     def _sync_clock_from_ocr_timestamp(self, detected_player_sec: float, session_id: int) -> bool:
@@ -4005,14 +4119,17 @@ class LiveSubtitleEngine(QObject):
                     self._force_uia_refresh = False
                 has_custom_box = (self._custom_region_phys is not None)
             target_cls = _get_window_class(target_hwnd) if target_hwnd else ""
+            uia_query_dur = 0.0
             if (
                 target_hwnd
                 and (not has_custom_box)
                 and (target_cls in _CHROMIUM_VIDEO_CLASSES)
-                and (now - self._last_uia_query_ts >= 0.24 or title_changed or force_uia)
+                and (now - self._last_uia_query_ts >= 0.14 or title_changed or force_uia)
             ):
                 self._last_uia_query_ts = now
+                _qt0 = time.monotonic()
                 uia_res = self._uia_probe.query(target_hwnd, force_refresh=(title_changed or force_uia))
+                uia_query_dur = max(0.0, time.monotonic() - _qt0)
 
             yt_title_from_win = YouTubeTranscriptLoader.extract_youtube_title_from_window(win_title)
             bili_title_from_win = BilibiliTranscriptLoader.extract_bilibili_title_from_window(win_title)
@@ -4076,7 +4193,7 @@ class LiveSubtitleEngine(QObject):
                                 return
                             self._last_native_box = None
                             if uia_sec is not None:
-                                if self._sync_clock_from_uia(float(uia_sec), session_id, uia_paused=uia_paused):
+                                if self._sync_clock_from_uia(float(uia_sec), session_id, uia_paused=uia_paused, query_dur=uia_query_dur):
                                     need_emit_uia = True
                         if need_emit_uia:
                             self._emit_snapshot()
@@ -4727,6 +4844,7 @@ class LiveSubtitleEngine(QObject):
                     self._uia_last_step_ts = 0.0
                     self._uia_step_dts.clear()
                     self._uia_back_cand = (-1.0, 0)
+                    self._resync_on_next_uia_step = False
                     self._ocr_back_cand = (-1, 0)
                     self._playback_playing = True
                     self._last_clock_tick_ts = time.perf_counter()

@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-1C1C1C?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20%7C%20PySide6-3776AB?style=flat-square)
 ![Offline Dict](https://img.shields.io/badge/Offline%20Lexicon-52%2C513%20Words-816D70?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v2.4.4-10B981?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v2.4.5-10B981?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -28,7 +28,7 @@
 
 ### 3. 全场景实时双语视频字幕（原位透视 HUD + 独立字幕台）
 - **三源自动协同切换**：
-  - **YouTube / Bilibili 免开 CC 外挂全片预译同步**：内置无窗 Windows UIA 浏览器探针锁相校准与 WBI / 应用内二维码扫码登录，自动抓取英文字幕轨并后台分批预译（支持 `[-2s]` / `[+2s]` 微调）；
+  - **YouTube / Bilibili 免开 CC 外挂全片预译同步**：优先解析 YouTube `json3` 词级毫秒时间戳（`tOffsetMs`），搭配内置无窗 Windows UIA 浏览器探针亚秒级锁相校准、倍速自适应与暂停/恢复防漂移及 WBI / 应用内二维码扫码登录，自动抓取英文字幕轨并后台分批预译（支持 `[-2s]` / `[+2s]` 微调）；
   - **全自动屏幕字幕捕获与框选 OCR**：针对无外挂字幕的本地课程录像或 PPT 嵌视频，支持框选任意字幕区域锁定 OCR 识别，并自动缝合滚动碎词与语义断句。
 - **原位透视悬浮字幕舱（HUD）**：利用 Windows `WDA_EXCLUDEFROMCAPTURE` 对截屏工具隐形，直接原位覆盖原视频单语字幕且不触发 OCR 自我循环；支持 `自动 / 墨黑 / 暖米纸` 三态色彩、字号/字重、**底板与字体独立双滑块不透明度**调节，以及基于 2x 高分屏细笔画检测与对比度联判的自适应显隐——干净背景保持无框纯字，遇到 PPT 原文叠字或暗图+白底跨界时自动升起紧贴字宽的一体化阶梯 Editorial 托板，彻底告别重影与全宽大黑框。
 - **一键导出双语学习笔记**：在独立字幕台中支持每帧 40 行分批零卡顿挂载，并将整节课程一键导出为带时间轴的 **Markdown（`.md`）** 或 **TXT（`.txt`）** 双语讲稿。
@@ -54,7 +54,7 @@
 ## 快速开始
 
 ### 方式一：下载绿色便携版（推荐）
-1. 前往 **[Releases](https://github.com/Gek1t/ScreenLex/releases/latest)** 下载最新的 `ScreenLex_v2.4.4_Windows_x64.zip`；
+1. 前往 **[Releases](https://github.com/Gek1t/ScreenLex/releases/latest)** 下载最新的 `ScreenLex_v2.4.5_Windows_x64.zip`；
 2. 解压到本地目录后，进入 `ScreenLex/` 文件夹直接双击运行 `ScreenLex.exe`；
 3. 屏幕边缘出现停靠微柄、系统托盘出现图标即表示已就绪（右键微柄或托盘可打开**设置**、**生词本**、**实时双语字幕**）。
 
@@ -100,8 +100,8 @@ pyinstaller ScreenLex.spec --noconfirm
 ├── run_desktop.py               # 桌面端主入口（单实例互斥、ONNX/WinRT 初始化时序、异常日志）
 ├── ScreenLex.spec               # PyInstaller 发行打包配置
 ├── requirements.txt             # Windows 运行时依赖清单
-├── CHANGELOG.md                 # 全版本更新日志（当前最新 v2.4.4）
-├── AGENTS.md                    # 架构约束与 Windows/Qt 踩坑规范（§§1-27）
+├── CHANGELOG.md                 # 全版本更新日志（当前最新 v2.4.5）
+├── AGENTS.md                    # 架构约束与 Windows/Qt 踩坑规范（§§1-28）
 ├── docs/screenshots/            # 界面截图资产
 └── desktop/
     ├── app.py                   # 全局协调器、托盘、热键调度、开机自启与窗口生命周期

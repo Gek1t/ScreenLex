@@ -2271,6 +2271,11 @@ class BilingualSubtitleWindow(QWidget):
         self._auto_plate_active: bool = False
         self._auto_plate_is_dark: bool = False
         self._auto_plate_hold_until: float = 0.0
+        self._last_backdrop_sample_ts: float = 0.0
+        self._deferred_backdrop_timer = QTimer(self)
+        self._deferred_backdrop_timer.setSingleShot(True)
+        self._deferred_backdrop_timer.setInterval(0)
+        self._deferred_backdrop_timer.timeout.connect(self._on_deferred_backdrop_tick)
         self._backdrop_timer = QTimer(self)
         self._backdrop_timer.setInterval(280)
         self._backdrop_timer.timeout.connect(self._on_backdrop_poll_tick)
@@ -2917,6 +2922,7 @@ class BilingualSubtitleWindow(QWidget):
         self._hud_top_fade_timer.stop()
         self._dwm_post_paint_timer.stop()
         self._proximity_timer.stop()
+        self._deferred_backdrop_timer.stop()
         self._backdrop_timer.stop()
         self._hist_batch_timer.stop()
         self._notice_timer.stop()
@@ -2934,6 +2940,7 @@ class BilingualSubtitleWindow(QWidget):
         self._hud_top_fade_timer.stop()
         self._dwm_post_paint_timer.stop()
         self._proximity_timer.stop()
+        self._deferred_backdrop_timer.stop()
         self._backdrop_timer.stop()
         self._hist_batch_timer.stop()
         self._hist_batch_data = None
@@ -3128,6 +3135,7 @@ class BilingualSubtitleWindow(QWidget):
     def _sample_and_apply_backdrop(self, force_repaint: bool = True):
         if not self._is_adaptive_contrast_active():
             return
+        self._last_backdrop_sample_ts = time.monotonic()
         # 自动模式下背景采样始终以 0% 透视底层真实画面为准，不受整体不透明度滑块干扰
         alpha = 0.0
         hud_rgb = (249.0, 248.0, 246.0)
@@ -3264,9 +3272,16 @@ class BilingualSubtitleWindow(QWidget):
             if force_repaint:
                 self._force_hud_full_repaint(flush_dwm=True)
 
+    def _on_deferred_backdrop_tick(self):
+        if not (self.isVisible() and self._is_adaptive_contrast_active()):
+            return
+        self._sample_and_apply_backdrop(force_repaint=True)
+
     def _on_backdrop_poll_tick(self):
         if not (self.isVisible() and self._is_adaptive_contrast_active()):
             self._backdrop_timer.stop()
+            return
+        if (time.monotonic() - getattr(self, "_last_backdrop_sample_ts", 0.0)) < 0.14:
             return
         self._sample_and_apply_backdrop(force_repaint=True)
 
@@ -4948,9 +4963,6 @@ class BilingualSubtitleWindow(QWidget):
         elif self._view_mode == MODE_INPLACE_HUD and not self._dragging and not self._resizing:
             self._sync_hud_hover_geometry()
 
-        if self.isVisible() and self._is_adaptive_contrast_active():
-            self._sample_and_apply_backdrop(force_repaint=False)
-
         top_vis_after = self.hud_top_widget.isVisible()
         cur_hud_snap = (
             getattr(self.hud_en_widget, "_text", ""),
@@ -4960,7 +4972,8 @@ class BilingualSubtitleWindow(QWidget):
             self._active_cn,
             len(self._row_widgets),
         )
-        if self.isVisible() and cur_hud_snap != prev_hud_snap:
+        hud_changed = (cur_hud_snap != prev_hud_snap)
+        if self.isVisible() and hud_changed:
             if getattr(self, "_use_dwm_glass", False):
                 if not self._hud_anim_timer.isActive():
                     self._force_hud_full_repaint(flush_dwm=False)
@@ -4984,6 +4997,14 @@ class BilingualSubtitleWindow(QWidget):
                     self._force_hud_full_repaint(flush_dwm=True)
                 else:
                     self.update()
+
+        if self.isVisible() and self._is_adaptive_contrast_active():
+            if hud_changed:
+                # 先立刻完成新字幕绘制上屏，再在下一轮事件循环执行背景采样，避免 BitBlt 拖慢切句首帧
+                if not self._deferred_backdrop_timer.isActive():
+                    self._deferred_backdrop_timer.start(0)
+            elif (time.monotonic() - getattr(self, "_last_backdrop_sample_ts", 0.0)) >= 0.14:
+                self._sample_and_apply_backdrop(force_repaint=False)
 
     def _append_history_row_widget(self, i: int, item: Dict[str, Any], is_transcript: bool, transcript_index: int):
         is_cur = is_transcript and (i == transcript_index)

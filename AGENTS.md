@@ -395,5 +395,18 @@
    - 仅 `hud_theme == "auto"` 时启用后台背景采样与自适应变色（深色视频 `dom_luma < 95` 强制墨黑托板防闪白卡）；锁定 `dark` 或 `light` 时必须停用后台采样并严格遵循用户所选阶梯托板与字色，绝不反向覆盖用户选择；
    - `plate_opacity_pct`（`0–100`，仅控制阶梯托板填充/细边/二次衰减投影）与 `text_opacity_pct`（`20–100`，仅控制 `InteractiveSubtitleText` 与 `_ShadowLabel` 的 `rgba` 字体透明度）必须完全独立；`InteractiveSubtitleText.set_palette_colors` 与 `_ShadowLabel.set_text_color` 必须经 `_parse_qcolor` 解析 `rgba(...)` 防止 `QColor` 拒收带透明通道字符串；悬停控制栏 `_HudTopBar` 始终维持独立暗色紧凑衬底与高对比亮色图标。
 
+---
+
+## 28. ⏱️ YouTube 外挂字幕 `json3` 词级时间轴、UIA 控制栏隐藏抗停与暂停防污染规约
+
+1. **`json3` `tOffsetMs` 优先于均匀文本切分**：
+   - `YouTubeTranscriptLoader.fetch_youtube_transcript` 必须优先请求 `fmt=json3` 提取逐词 `tOffsetMs`，通过 `_split_item_by_sentences` / `merge_raw_segments` 透传精确句界时间戳；严禁先请求 `srv3`/`vtt` 后按词数线性均分（尾部停顿或长尾句会导致句界滞后 `0.5s+`）。
+2. **YouTube 控制栏自动隐藏时 UIA 进度冻结禁区（严禁无显式 Pause 停表）**：
+   - 当鼠标静止、YouTube 控制栏触发 `.ytp-autohide` 隐藏后，Edge/Chrome UIA 读取到的 `Seek slider` 整数秒会在 `paused=False` 状态下原生冻结 `2–4s+` 才跃变；
+   - `_sync_clock_from_uia` **严禁**对 `uia_sec` 引入“整数秒未变上限软锁停 (`cap_sec`)”——只要 `uia_paused=False` 就必须信任并放行 80ms 本地时钟持续推进，仅在显式检出 Play 按钮（含中文 `"播放 (k)"`，正则 `^(?:Play|播放|继续播放)(?:\s*\([kK]\))?$`）即 `uia_paused=True` 时零等待锁停。
+3. **暂停防污染倍速与恢复相位回校**：
+   - 任何暂停、`uia_paused` 或暂停恢复后的首个整数跳变必须清空 `_uia_rate_anchor_sec` / `_uia_step_dts` 且禁止进入倍速估算（严防 `0.7s–2.0s` 短暂停把 `1.0x` 污染为 `0.75x–0.92x`）；同时标记 `_resync_on_next_uia_step`，在恢复后的首个快速整数跳变（`query_dur <= 0.15`）精准重同步相位，不被 `in_valid_int_window` 锁死历史超前漂移。
+4. **切句首帧热路径与背景采样解耦**：
+   - `BilingualSubtitleWindow.update_subtitle_data` 在切句变化帧必须先完成文字重绘上屏，再经 `0ms` 单次定时器 `_deferred_backdrop_timer` 执行 `_sample_and_apply_backdrop`，严禁同步 BitBlt 阻塞切句首帧呈现。
 
 
