@@ -1,5 +1,7 @@
 import re
 import os
+import html
+import ssl
 import select
 import socket
 import time
@@ -1187,7 +1189,123 @@ _DEF_CACHE: "OrderedDict[str, List[Dict[str, str]]]" = OrderedDict()
 _PHONE_CACHE: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
 _DICT_CACHE_LOCK = threading.Lock()
 _DICT_CACHE_MAX = 512
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _create_connection_fast(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """Happy Eyeballs (RFC 8305) 双栈连接：遇到 IPv6 路由故障时在 220ms 内并行回退 IPv4，彻底杜绝另一台电脑卡死超时。"""
+    host, port = address
+    eff_timeout = 3.5 if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None else max(0.2, float(timeout))
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"getaddrinfo returned empty list for {host}:{port}")
+
+    v6_infos = [i for i in infos if i[0] == socket.AF_INET6]
+    v4_infos = [i for i in infos if i[0] == socket.AF_INET]
+
+    def _dial_list(candidates, sock_timeout):
+        last_err = None
+        for af, st, pr, _, sa in candidates:
+            s = None
+            try:
+                s = socket.socket(af, st, pr)
+                s.settimeout(sock_timeout)
+                if source_address:
+                    s.bind(source_address)
+                s.connect(sa)
+                return s
+            except OSError as exc:
+                last_err = exc
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        if last_err is not None:
+            raise last_err
+        raise OSError("no address candidates")
+
+    if not (v6_infos and v4_infos):
+        return _dial_list(infos, eff_timeout)
+
+    state = {"sock": None, "err": None, "done_count": 0}
+    cond = threading.Condition()
+
+    def _worker(cands):
+        s = None
+        err = None
+        try:
+            s = _dial_list(cands, eff_timeout)
+        except Exception as exc:
+            err = exc
+        with cond:
+            state["done_count"] += 1
+            if s is not None:
+                if state["sock"] is None:
+                    state["sock"] = s
+                else:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            elif state["err"] is None:
+                state["err"] = err
+            cond.notify_all()
+
+    t_v6 = threading.Thread(target=_worker, args=(v6_infos,), daemon=True)
+    t_v6.start()
+    deadline = time.monotonic() + eff_timeout
+    with cond:
+        lead_end = min(deadline, time.monotonic() + 0.22)
+        while state["sock"] is None and state["done_count"] < 1 and time.monotonic() < lead_end:
+            cond.wait(timeout=max(0.01, lead_end - time.monotonic()))
+        if state["sock"] is not None:
+            return state["sock"]
+
+    t_v4 = threading.Thread(target=_worker, args=(v4_infos,), daemon=True)
+    t_v4.start()
+    with cond:
+        while state["sock"] is None and state["done_count"] < 2 and time.monotonic() < deadline:
+            cond.wait(timeout=max(0.01, deadline - time.monotonic()))
+        if state["sock"] is not None:
+            return state["sock"]
+        err = state["err"]
+    raise err if isinstance(err, OSError) else TimeoutError(f"timed out connecting to {host}:{port}")
+
+
+class _FastHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _create_connection_fast((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _FastHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        raw_sock = _create_connection_fast((self.host, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _FastHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_FastHTTPConnection, req)
+
+
+class _FastHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_FastHTTPSConnection, req, context=self._context)
+
+
+_DIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _FastHTTPHandler(),
+    _FastHTTPSHandler(context=ssl.create_default_context()),
+)
 # 四层物理隔离线程池：编排池 (_PIPELINE_EXECUTOR)、短语子池 (_PHRASE_EXECUTOR)、前台查词 HTTP 池 (_USER_HTTP_EXECUTOR)、后台字幕 HTTP 池 (_HTTP_RACE_EXECUTOR)
 _PIPELINE_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="screenlex_pipe")
 _PHRASE_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="screenlex_phrase")
@@ -1386,9 +1504,9 @@ def _http_post_keepalive(
         if conn is None:
             eff_timeout = timeout
             if scheme == "https":
-                conn = http.client.HTTPSConnection(host, timeout=eff_timeout)
+                conn = _FastHTTPSConnection(host, timeout=eff_timeout)
             else:
-                conn = http.client.HTTPConnection(host, timeout=eff_timeout)
+                conn = _FastHTTPConnection(host, timeout=eff_timeout)
             reused = False
         else:
             eff_timeout = min(timeout, 1.4)
@@ -1448,6 +1566,38 @@ def _http_post_keepalive(
     return b""
 
 
+def _parse_youdao_jsonapi_s(raw: bytes) -> List[str]:
+    """解析 dict.youdao.com/jsonapi_s 的免登录机器翻译字段（支持 \\n 分行批量翻译）。"""
+    try:
+        res = json.loads(raw.decode("utf-8", "ignore"))
+        tran = ((res.get("fanyi") or {}).get("tran") or "").strip()
+        if tran:
+            return [line.strip() for line in tran.splitlines() if line.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _parse_youdao_mobile_translate(raw: bytes) -> List[str]:
+    """解析 m.youdao.com/translate 响应（支持单词、短语、长句与 \\n 分行批量翻译）。"""
+    try:
+        txt = raw.decode("utf-8", "ignore")
+        m = re.search(r'<ul[^>]*id=["\']translateResult["\'][^>]*>(.*?)</ul>', txt, re.S)
+        if not m:
+            return []
+        lines: List[str] = []
+        for item in re.findall(r"<li[^>]*>(.*?)</li>", m.group(1), re.S):
+            plain = html.unescape(re.sub(r"<[^>]+>", "", item))
+            for line in plain.splitlines():
+                s = line.strip()
+                if s:
+                    lines.append(s)
+        return lines
+    except Exception:
+        pass
+    return []
+
+
 def prewarm_translation_connections():
     """后台异步预热翻译接口 Keep-Alive 长连接与 DNS/TLS 会话，消除首句冷启动延迟。"""
     global _PREWARM_TS
@@ -1475,25 +1625,39 @@ def prewarm_translation_connections():
         except Exception:
             pass
 
-    def _warm_youdao():
+    def _warm_youdao_jsonapi():
         try:
             _http_post_keepalive(
-                "http",
-                "aidemo.youdao.com",
-                "/trans",
-                urllib.parse.urlencode({"q": "ok", "from": "Auto", "to": "zh-CHS"}).encode("utf-8"),
+                "https",
+                "dict.youdao.com",
+                "/jsonapi_s?doctype=json&jsonversion=4",
+                urllib.parse.urlencode({"q": "ok.", "le": "en", "t": "1", "client": "web", "keyfrom": "webdict"}).encode("utf-8"),
                 {
                     "Content-Type": "application/x-www-form-urlencoded",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Referer": "http://ai.youdao.com/",
-                    "Origin": "http://ai.youdao.com",
                 },
                 timeout=2.0,
             )
         except Exception:
             pass
 
-    for fn in (_warm_edge, _warm_edge, _warm_youdao):
+    def _warm_youdao_mobile():
+        try:
+            _http_post_keepalive(
+                "https",
+                "m.youdao.com",
+                "/translate",
+                urllib.parse.urlencode({"inputtext": "ok", "type": "AUTO"}).encode("utf-8"),
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
+                },
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+
+    for fn in (_warm_edge, _warm_youdao_jsonapi, _warm_youdao_mobile):
         try:
             _HTTP_RACE_EXECUTOR.submit(fn)
         except Exception:
@@ -1537,51 +1701,45 @@ def translate_text(text: str) -> str:
     if cached is not None:
         return cached
 
-    # 国内多轨并发极速竞速引擎（有道 HTTP/HTTPS 直连 + 微软 Edge 直连 + 活代理并发轨道）
-    def _fetch_youdao_http():
-        data = urllib.parse.urlencode({"q": clean, "from": "Auto", "to": "zh-CHS"}).encode("utf-8")
+    # 国内多轨并发极速竞速引擎（有道 jsonapi_s + 有道 m.youdao 免登录直连 + 微软 Edge 直连 + 活代理并发轨道）
+    def _fetch_youdao_jsonapi():
+        data = urllib.parse.urlencode({"q": clean, "le": "en", "t": "1", "client": "web", "keyfrom": "webdict"}).encode("utf-8")
         try:
             raw = _http_post_keepalive(
-                "http",
-                "aidemo.youdao.com",
-                "/trans",
+                "https",
+                "dict.youdao.com",
+                "/jsonapi_s?doctype=json&jsonversion=4",
                 data,
                 {
                     "Content-Type": "application/x-www-form-urlencoded",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Referer": "http://ai.youdao.com/",
-                    "Origin": "http://ai.youdao.com",
                 },
                 timeout=2.8,
             )
-            res = json.loads(raw.decode("utf-8"))
-            t = "\n".join(x.strip() for x in res.get("translation", []) if x and x.strip())
-            if t and t.strip():
-                return t.strip()
+            lines = _parse_youdao_jsonapi_s(raw)
+            if lines:
+                return "\n".join(lines).strip()
         except Exception:
             pass
         return ""
 
-    def _fetch_youdao_https():
-        data = urllib.parse.urlencode({"q": clean, "from": "Auto", "to": "zh-CHS"}).encode("utf-8")
+    def _fetch_youdao_mobile():
+        data = urllib.parse.urlencode({"inputtext": clean, "type": "AUTO"}).encode("utf-8")
         try:
             raw = _http_post_keepalive(
                 "https",
-                "aidemo.youdao.com",
-                "/trans",
+                "m.youdao.com",
+                "/translate",
                 data,
                 {
                     "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Referer": "https://ai.youdao.com/",
-                    "Origin": "https://ai.youdao.com",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
                 },
-                timeout=2.8,
+                timeout=3.0,
             )
-            res = json.loads(raw.decode("utf-8"))
-            t = "\n".join(x.strip() for x in res.get("translation", []) if x and x.strip())
-            if t and t.strip():
-                return t.strip()
+            lines = _parse_youdao_mobile_translate(raw)
+            if lines:
+                return "\n".join(lines).strip()
         except Exception:
             pass
         return ""
@@ -1609,7 +1767,7 @@ def translate_text(text: str) -> str:
             pass
         return ""
 
-    tasks = [_fetch_edge, _fetch_youdao_http, _fetch_youdao_https]
+    tasks = [_fetch_youdao_jsonapi, _fetch_youdao_mobile, _fetch_edge]
     live_proxies = None if _is_network_mocked() else _get_live_system_proxy()
     if live_proxies:
         def _fetch_edge_proxy():
@@ -1633,7 +1791,27 @@ def translate_text(text: str) -> str:
             except Exception:
                 pass
             return ""
-        tasks.append(_fetch_edge_proxy)
+
+        def _fetch_youdao_mobile_proxy():
+            data = urllib.parse.urlencode({"inputtext": clean, "type": "AUTO"}).encode("utf-8")
+            try:
+                raw = _http_post_via_proxy(
+                    "https://m.youdao.com/translate",
+                    data,
+                    {
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
+                    },
+                    live_proxies,
+                    timeout=4.0,
+                )
+                lines = _parse_youdao_mobile_translate(raw)
+                if lines:
+                    return "\n".join(lines).strip()
+            except Exception:
+                pass
+            return ""
+        tasks.extend([_fetch_edge_proxy, _fetch_youdao_mobile_proxy])
 
     futures = [_USER_HTTP_EXECUTOR.submit(task) for task in tasks]
     try:
@@ -1731,28 +1909,42 @@ def translate_batch(texts: List[str]) -> List[str]:
             pass
         return []
 
-    def _batch_youdao() -> List[str]:
+    def _batch_youdao_jsonapi() -> List[str]:
         try:
-            data = urllib.parse.urlencode({"q": "\n".join(uncached_clean), "from": "Auto", "to": "zh-CHS"}).encode("utf-8")
+            data = urllib.parse.urlencode({"q": "\n".join(uncached_clean), "le": "en", "t": "1", "client": "web", "keyfrom": "webdict"}).encode("utf-8")
             raw = _http_post_keepalive(
-                "http",
-                "aidemo.youdao.com",
-                "/trans",
+                "https",
+                "dict.youdao.com",
+                "/jsonapi_s?doctype=json&jsonversion=4",
                 data,
                 {
                     "Content-Type": "application/x-www-form-urlencoded",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Referer": "http://ai.youdao.com/",
-                    "Origin": "http://ai.youdao.com",
                 },
                 timeout=3.5,
             )
-            res = json.loads(raw.decode("utf-8"))
-            lines: List[str] = []
-            for entry in res.get("translation", []):
-                if entry:
-                    lines.extend(x.strip() for x in str(entry).splitlines())
-            lines = [x for x in lines if x]
+            lines = _parse_youdao_jsonapi_s(raw)
+            if len(lines) == len(uncached_clean):
+                return lines
+        except Exception:
+            pass
+        return []
+
+    def _batch_youdao_mobile() -> List[str]:
+        try:
+            data = urllib.parse.urlencode({"inputtext": "\n".join(uncached_clean), "type": "AUTO"}).encode("utf-8")
+            raw = _http_post_keepalive(
+                "https",
+                "m.youdao.com",
+                "/translate",
+                data,
+                {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
+                },
+                timeout=3.8,
+            )
+            lines = _parse_youdao_mobile_translate(raw)
             if len(lines) == len(uncached_clean):
                 return lines
         except Exception:
@@ -1760,7 +1952,7 @@ def translate_batch(texts: List[str]) -> List[str]:
         return []
 
     batch_out: List[str] = []
-    batch_tasks = [_batch_edge, _batch_youdao]
+    batch_tasks = [_batch_edge, _batch_youdao_jsonapi, _batch_youdao_mobile]
     live_proxies = _get_live_system_proxy()
     if live_proxies:
         def _batch_edge_proxy() -> List[str]:
@@ -1786,7 +1978,26 @@ def translate_batch(texts: List[str]) -> List[str]:
             except Exception:
                 pass
             return []
-        batch_tasks.append(_batch_edge_proxy)
+
+        def _batch_youdao_mobile_proxy() -> List[str]:
+            try:
+                raw = _http_post_via_proxy(
+                    "https://m.youdao.com/translate",
+                    urllib.parse.urlencode({"inputtext": "\n".join(uncached_clean), "type": "AUTO"}).encode("utf-8"),
+                    {
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
+                    },
+                    live_proxies,
+                    timeout=4.5,
+                )
+                lines = _parse_youdao_mobile_translate(raw)
+                if len(lines) == len(uncached_clean):
+                    return lines
+            except Exception:
+                pass
+            return []
+        batch_tasks.extend([_batch_edge_proxy, _batch_youdao_mobile_proxy])
 
     futures = [_HTTP_RACE_EXECUTOR.submit(t) for t in batch_tasks]
     try:

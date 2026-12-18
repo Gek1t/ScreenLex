@@ -1,5 +1,16 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.6 (2026-12-18)
+
+> **跨网络环境直连高可用翻译与 YouTube 暂停零回退/探针稳定性修复**：彻底解决另一台电脑在无外网/代理或 IPv6 异常环境下持续误报离线的问题，同时消除在 YouTube 秒中后段点击暂停时字幕向整数地板倒退及 UIA 命令行超长静默失败的隐患。
+
+- **替换失效有道翻译通道与 Happy Eyeballs 双栈快速连接（[`desktop/dictionary_service.py`](desktop/dictionary_service.py)）**：
+  - 修复上游 `aidemo.youdao.com/trans` 接口全线返回 `401 not login` 导致整句与批量翻译单点依赖海外 Edge 节点的问题，全面接入免登录国内直连双轨 **`dict.youdao.com/jsonapi_s`**（`_parse_youdao_jsonapi_s`）与 **`m.youdao.com/translate`**（`_parse_youdao_mobile_translate`），覆盖单词、短语、长句与字幕批量预译，并在代理可用时同步开启有道代理竞速轨；
+  - 新增 RFC 8305 双栈连接器 `_create_connection_fast` 并注入 `_DIRECT_OPENER` 与 Keep-Alive 连接池，当 IPv6 在 `220ms` 内未能完成握手时并行回退 IPv4，彻底消除 IPv6 路由故障主机超时误判离线的问题。
+- **YouTube 暂停整数区间原地定格与 UIA Deflate 压缩加载（[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)）**：
+  - 修复控制栏隐藏唤醒点击暂停（`uia_paused=True`）时因 `half_lag = 0` 触发 `err <= -0.38` 导致 `_playback_sec` 向整数地板倒退 `0.4s–1.1s` 的缺陷：暂停时刻只要本地时钟落在 `[uia_sec, uia_sec + 1.15 * rate]` 整数区间内即原地定格，并在恢复唤醒时轻补 `0.07s` 半轮询感知周期；
+  - 完善 `_UIA_PROBE_PS` 中文 YouTube 播放器容器识别（含向上追溯 `$slider` 父容器兜底）；同时通过 `_BrowserUIAProbe._build_encoded_command` 对常驻 PowerShell 脚本进行 `zlib` raw-deflate 内存压缩后经 `DeflateStream` 执行，将命令行长度由 33K+ 压降至 `~12.7K` 字符，彻底杜绝触发 Windows 32,767 字符上限导致的 `WinError 206` 静默失效。
+
 ## v2.4.5 (2026-12-17)
 
 > **YouTube 外挂字幕亚秒级零滞后锁相与暂停同步专项修复**：彻底消除词级时间轴均分偏差、UIA 轮询与首帧渲染拖滞造成的 ~0.5 秒延迟，解决短暂停污染播放倍速、暂停锁停迟滞及控制栏自动隐藏误停等边缘同步问题。

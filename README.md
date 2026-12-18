@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-1C1C1C?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20%7C%20PySide6-3776AB?style=flat-square)
 ![Offline Dict](https://img.shields.io/badge/Offline%20Lexicon-52%2C513%20Words-816D70?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v2.4.5-10B981?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v2.4.6-10B981?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -23,7 +23,7 @@
 
 ### 2. 52,513 词真·离线全词库 + 联网双轨增强
 - **0ms 真·离线兜底（[offline_dict.db](desktop/offline_dict.db)）**：基于 MIT 协议 ECDICT 核心词频表与内置学术语料编译的 `3.66 MB` 只读 `WITHOUT ROWID` SQLite 词库，内置 `52,513` 条常见与四六级/考研/雅思/托福/GRE 词汇，支持屈折/派生词形还原与标准 Unicode IPA 音标离线推演。
-- **直连 / 活代理并行竞速**：通过 80ms TCP 系统代理探活（死代理 `<5ms` 跳过防挂起）并行竞速有道与微软 Edge 翻译通道，并在 Keep-Alive 复用前自动清理半开死链。
+- **直连 / 活代理并行竞速与 Happy Eyeballs 双栈连接**：通过 80ms TCP 系统代理探活（死代理 `<5ms` 跳过防挂起）与 RFC 8305 双栈快速回退（IPv6 异常 `220ms` 内自动切 IPv4），并行竞速国内免登录有道通道（`jsonapi_s` / `m.youdao`）与微软 Edge 通道，并在 Keep-Alive 复用前自动清理半开死链。
 - **独立离线提示条与重试**：断网或超时时不再污染释义/译文主体区，改以独立 Editorial 轻量提示条显示状态并提供防连点「重试」按钮；2–3 词短语支持逐词离线参考释义（`offline_partial`）。
 
 ### 3. 全场景实时双语视频字幕（原位透视 HUD + 独立字幕台）
@@ -54,7 +54,7 @@
 ## 快速开始
 
 ### 方式一：下载绿色便携版（推荐）
-1. 前往 **[Releases](https://github.com/Gek1t/ScreenLex/releases/latest)** 下载最新的 `ScreenLex_v2.4.5_Windows_x64.zip`；
+1. 前往 **[Releases](https://github.com/Gek1t/ScreenLex/releases/latest)** 下载最新的 `ScreenLex_v2.4.6_Windows_x64.zip`；
 2. 解压到本地目录后，进入 `ScreenLex/` 文件夹直接双击运行 `ScreenLex.exe`；
 3. 屏幕边缘出现停靠微柄、系统托盘出现图标即表示已就绪（右键微柄或托盘可打开**设置**、**生词本**、**实时双语字幕**）。
 
@@ -100,8 +100,8 @@ pyinstaller ScreenLex.spec --noconfirm
 ├── run_desktop.py               # 桌面端主入口（单实例互斥、ONNX/WinRT 初始化时序、异常日志）
 ├── ScreenLex.spec               # PyInstaller 发行打包配置
 ├── requirements.txt             # Windows 运行时依赖清单
-├── CHANGELOG.md                 # 全版本更新日志（当前最新 v2.4.5）
-├── AGENTS.md                    # 架构约束与 Windows/Qt 踩坑规范（§§1-28）
+├── CHANGELOG.md                 # 全版本更新日志（当前最新 v2.4.6）
+├── AGENTS.md                    # 架构约束与 Windows/Qt 踩坑规范（§§1-29）
 ├── docs/screenshots/            # 界面截图资产
 └── desktop/
     ├── app.py                   # 全局协调器、托盘、热键调度、开机自启与窗口生命周期

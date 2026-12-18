@@ -409,4 +409,17 @@
 4. **切句首帧热路径与背景采样解耦**：
    - `BilingualSubtitleWindow.update_subtitle_data` 在切句变化帧必须先完成文字重绘上屏，再经 `0ms` 单次定时器 `_deferred_backdrop_timer` 执行 `_sample_and_apply_backdrop`，严禁同步 BitBlt 阻塞切句首帧呈现。
 
+---
+
+## 29. 🌐 多网络高可用翻译回退、Happy Eyeballs 与 UIA 命令行长度上限规约
+
+1. **禁止整句/批量翻译单点依赖单一海外或鉴权接口**：
+   - `aidemo.youdao.com/trans` 已不可免登录使用（返回 `401 not login`）；`translate_text`、`translate_batch` 与 `prewarm_translation_connections` 必须保持至少两条国内免登录直连轨道（`dict.youdao.com/jsonapi_s` 与 `m.youdao.com/translate`）与微软 Edge 并发竞速，并在探测到有效系统代理时同时为有道与 Edge 挂载代理轨道。
+   - **Happy Eyeballs (RFC 8305) 双栈快速回退**：Keep-Alive 与 `_DIRECT_OPENER` 连接层必须经由 `_create_connection_fast` 拨号，若 `AF_INET6` 在 `220ms` 内未连上即并行尝试 `AF_INET`，严禁让默认串行 `getaddrinfo` 在半残 IPv6 环境下耗尽整个请求超时时间。
+2. **暂停定格整数区间禁止向整数地板倒退**：
+   - `uia_paused=True` 且非后退 Seek 时（包括 `.ytp-autohide` 结束后点击暂停引起的整数跳变），只要 `_playback_sec` 已位于 `[uia_sec + offset, uia_sec + offset + 1.15 * rate]` 合法整数窗口内即原地定格，严禁因 `half_lag = 0` 将时钟拽回 `uia_sec + 0.0`。
+3. **PowerShell `-EncodedCommand` 严守 Windows 32,767 字符上限 (`WinError 206`)**：
+   - 向 `powershell.exe` 传入常驻 UIA 探针脚本时，必须经 `_BrowserUIAProbe._build_encoded_command` 做 `zlib` raw-deflate（`wbits=-15`）+ `.NET DeflateStream` 解压封装（长度严格控制在 `< 24,000` 字符），严禁直接裸传未压缩 UTF-16LE Base64 突破 `CreateProcess` 长度限制。
+
+
 

@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
@@ -2530,7 +2531,7 @@ function Find-BrowserNodes([long]$h) {
         $grps = $root.FindAll($T_DESC, $C_GRP)
         foreach ($g in $grps) {
             $gn = $g.Current.Name
-            if ($gn -match 'YouTube Video Player|Video Player|哔哩哔哩播放器|bpx-player') { $player = $g; break }
+            if ($gn -match 'YouTube Video Player|YouTube 视频播放器|Video Player|视频播放器|哔哩哔哩播放器|bpx-player') { $player = $g; break }
         }
     }
 
@@ -2561,6 +2562,22 @@ function Find-BrowserNodes([long]$h) {
                 }
             } catch {}
         }
+    }
+    if (-not $player -and $slider) {
+        try {
+            $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+            $cur = $slider
+            for ($step = 0; $step -lt 4; $step++) {
+                $par = $walker.GetParent($cur)
+                if (-not $par) { break }
+                $pr = $par.Current.BoundingRectangle
+                if (-not $pr.IsEmpty -and $pr.Width -gt 200 -and $pr.Height -gt 120) {
+                    $hasBtn = $par.FindFirst($T_DESC, $C_BTN)
+                    if ($hasBtn) { $player = $par; break }
+                }
+                $cur = $par
+            }
+        } catch {}
     }
     return @{ Win=$win; Addr=$addr; Doc=$doc; Slider=$slider; Player=$player; Tick=0; LastUrl='' }
 }
@@ -2787,6 +2804,22 @@ class _BrowserUIAProbe:
         except Exception:
             pass
 
+    @staticmethod
+    def _build_encoded_command(script_text: str = _UIA_PROBE_PS) -> str:
+        """压缩封装 PowerShell 常驻脚本为短 EncodedCommand，彻底规避 Windows 32767 字符命令行上限 (WinError 206)。"""
+        comp = zlib.compressobj(level=9, wbits=-15)
+        raw_def = comp.compress(script_text.encode("utf-8")) + comp.flush()
+        def_b64 = base64.b64encode(raw_def).decode("ascii")
+        ps_loader = (
+            "$ProgressPreference='SilentlyContinue';"
+            f"$b=[Convert]::FromBase64String('{def_b64}');"
+            "$ms=New-Object IO.MemoryStream(,$b);"
+            "$ds=New-Object IO.Compression.DeflateStream($ms,[IO.Compression.CompressionMode]::Decompress);"
+            "$sr=New-Object IO.StreamReader($ds,[Text.Encoding]::UTF8);"
+            "Invoke-Expression ($sr.ReadToEnd())"
+        )
+        return base64.b64encode(ps_loader.encode("utf-16-le")).decode("ascii")
+
     def _ensure_proc(self) -> Tuple[Optional[subprocess.Popen], Optional[queue.Queue], bool]:
         with self._proc_lock:
             if self._closed:
@@ -2794,7 +2827,7 @@ class _BrowserUIAProbe:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc, self._out_queue, False
             try:
-                b64 = base64.b64encode(_UIA_PROBE_PS.encode("utf-16-le")).decode("ascii")
+                b64 = self._build_encoded_command(_UIA_PROBE_PS)
                 proc = subprocess.Popen(
                     [self._ps_exe, "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", b64],
                     stdin=subprocess.PIPE,
@@ -3659,9 +3692,10 @@ class LiveSubtitleEngine(QObject):
 
             if prev_raw is None or is_seek_back or is_seek_fwd:
                 self._resync_on_next_uia_step = False
+                pause_upper = (uia_sec + self._manual_time_offset + 1.15 * max(1.0, self._playback_rate)) if uia_paused else (target_sec + (1.10 if prev_raw is None else 1.15))
                 if (
                     not is_seek_back
-                    and target_sec <= self._playback_sec <= target_sec + (1.10 if prev_raw is None else 1.05)
+                    and (uia_sec + self._manual_time_offset) <= self._playback_sec <= pause_upper
                 ):
                     pass
                 elif (
@@ -3672,16 +3706,40 @@ class LiveSubtitleEngine(QObject):
                     and self._playback_sec >= min_keep - 0.02
                 ):
                     pass
+                elif uia_paused and not is_seek_back:
+                    floor_p = max(0.0, uia_sec + self._manual_time_offset)
+                    self._playback_sec = (floor_p + 0.95) if self._playback_sec > pause_upper else floor_p
                 else:
                     self._playback_sec = target_sec
+            elif uia_paused:
+                # 暂停瞬间即便恰好遇到整数秒跳变，只要当前时钟仍在 [uia_sec, uia_sec+1.15) 整数区间内就原地定格，严禁向整数向下取整倒退
+                floor_p = max(0.0, uia_sec + self._manual_time_offset)
+                ceil_p = floor_p + 1.15 * max(1.0, self._playback_rate)
+                if self._playback_sec < floor_p:
+                    self._playback_sec = floor_p
+                elif self._playback_sec > ceil_p:
+                    clamp_p = floor_p + 0.95
+                    if min_keep is not None and (clamp_p - min_keep) > -0.85:
+                        clamp_p = max(clamp_p, min_keep)
+                    self._playback_sec = clamp_p
+                self._resync_on_next_uia_step = True
             elif (not self._playback_playing) or fresh_resync:
-                keep_tol = -0.85 if fresh_resync else -2.5
-                if is_natural_step and min_keep is not None and (target_sec - min_keep) > keep_tol:
-                    self._playback_sec = max(target_sec, min_keep)
-                else:
-                    self._playback_sec = target_sec
                 if fresh_resync:
+                    # 仅在明显滞后 (< target_sec) 或真正越过整数窗口/超前 >0.50s 时修正，防止正常毫秒波动被向后拽回
+                    win_hi = max(target_sec + 0.50, uia_sec + self._manual_time_offset + 1.05 * max(1.0, self._playback_rate))
+                    if self._playback_sec < target_sec:
+                        self._playback_sec = target_sec
+                    elif self._playback_sec > win_hi or (target_sec - self._playback_sec) <= -0.50:
+                        if min_keep is not None and (target_sec - min_keep) > -0.85:
+                            self._playback_sec = max(target_sec, min_keep)
+                        else:
+                            self._playback_sec = target_sec
                     self._resync_on_next_uia_step = False
+                else:
+                    if is_natural_step and min_keep is not None and (target_sec - min_keep) > -2.5:
+                        self._playback_sec = max(target_sec, min_keep)
+                    else:
+                        self._playback_sec = target_sec
             elif err >= 1.1:
                 self._playback_sec = target_sec
             elif err <= -1.25:
@@ -3753,8 +3811,9 @@ class LiveSubtitleEngine(QObject):
                             self._ensure_transcript_window_translated(new_idx, session_id, radius_before=2, radius_after=15)
                     changed = True
             elif (not self._playback_playing) and self._last_uia_change_ts > 0.0:
-                # 暂停恢复瞬间立刻唤醒本地 80ms 时钟，并标记下一个整数秒跳变执行精准相位回校
+                # 暂停恢复瞬间立刻唤醒本地 80ms 时钟（轻补半个轮询感知周期），并标记下一个整数秒跳变执行精准相位回校
                 self._playback_playing = True
+                self._playback_sec += 0.07 * min(2.0, max(0.5, self._playback_rate))
                 self._resync_on_next_uia_step = True
                 self._uia_rate_anchor_sec = None
                 self._uia_rate_anchor_ts = 0.0
