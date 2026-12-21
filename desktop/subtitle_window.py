@@ -154,6 +154,15 @@ _u32.GetWindowRect.restype = wintypes.BOOL
 _u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 _u32.SetWindowPos.restype = wintypes.BOOL
 
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.GetCurrentThreadId.argtypes = []
+_k32.GetCurrentThreadId.restype = wintypes.DWORD
+
+_RE_STRIP_OUTER_PUNCT = re.compile(r"^[,.;:!?\"'“”‘’]+|[,.;:!?\"'“”‘’]+$")
+_RE_CALL_EXPR = re.compile(r"[A-Za-z]+\([A-Za-z0-9_]+\)")
+_RE_STRIP_NON_WORD = re.compile(r"^[^\w]+|[^\w]+$")
+_RE_RGBA_CSS = re.compile(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
+
 _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 _gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -226,24 +235,20 @@ def _compute_clutter_and_dom_bg(arr_rgb: Any) -> Tuple[float, Tuple[float, float
         if c1 - c0 < 3:
             busy_flags.append(0)
             continue
-        patch = arr_rgb[:, c0:c1, :]
-        p_med = _np.median(patch.reshape(-1, 3), axis=0)
-        cdist = _np.max(_np.abs(patch - p_med), axis=2)
-        stroke_ratio = float(_np.mean(cdist >= 28.0))
         ec1 = min(c1 - 1, rising_x.shape[1])
         if ec1 <= c0:
             busy_flags.append(0)
             continue
-        r_slice = rising_x[:, c0:ec1]
-        row_crossings = _np.sum(r_slice, axis=1)
-        active_rows_ratio = float(_np.mean(row_crossings >= 2))
-        mean_crossings = float(_np.mean(row_crossings))
-        is_busy = (
-            (0.035 <= stroke_ratio <= 0.65)
-            and (active_rows_ratio >= 0.20)
-            and (mean_crossings >= 0.65)
-        )
-        busy_flags.append(1 if is_busy else 0)
+        # 先检测布尔上升沿密度，干净背景块直接跳过昂贵的 3D float32 中位数计算
+        row_crossings = _np.sum(rising_x[:, c0:ec1], axis=1)
+        if float(_np.mean(row_crossings >= 2)) < 0.20 or float(_np.mean(row_crossings)) < 0.65:
+            busy_flags.append(0)
+            continue
+        patch = arr_rgb[:, c0:c1, :]
+        p_med = _np.median(patch.reshape(-1, 3), axis=0)
+        cdist = _np.max(_np.abs(patch - p_med), axis=2)
+        stroke_ratio = float(_np.mean(cdist >= 28.0))
+        busy_flags.append(1 if (0.035 <= stroke_ratio <= 0.65) else 0)
 
     total_busy = sum(busy_flags)
     global_ratio = total_busy / max(1, len(busy_flags))
@@ -390,9 +395,7 @@ def sample_screen_region_rgb(
             _u32.ReleaseDC(None, hdc_scr)
 
 
-def sample_screen_region_luma(x: int, y: int, w: int, h: int) -> Optional[float]:
-    """高速采样屏幕区域中位感知亮度 (0..255)。"""
-    samples = sample_screen_region_rgb(x, y, w, h)
+def _median_luma_bt601(samples: Any) -> Optional[float]:
     if samples is None:
         return None
     if _np is not None and hasattr(samples, "shape"):
@@ -402,6 +405,11 @@ def sample_screen_region_luma(x: int, y: int, w: int, h: int) -> Optional[float]
         return float(_np.median(luma))
     lumas = sorted(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in samples)
     return float(lumas[len(lumas) // 2]) if lumas else None
+
+
+def sample_screen_region_luma(x: int, y: int, w: int, h: int) -> Optional[float]:
+    """高速采样屏幕区域中位感知亮度 (0..255)。"""
+    return _median_luma_bt601(sample_screen_region_rgb(x, y, w, h))
 
 
 def _quantile_sorted(sorted_vals: List[float], q: float) -> float:
@@ -445,17 +453,21 @@ def analyze_backdrop_contrast(
         arr = _np.asarray(rgb_samples, dtype=_np.float32).reshape(-1, 3)
         if arr.shape[0] == 0:
             return (True if prev_fg_is_light is None else bool(prev_fg_is_light), float(prev_halo_strength))
-        eff = _np.clip(
-            arr * inv_a + _np.array([hr * a, hg * a, hb * a], dtype=_np.float32),
-            0.0,
-            255.0,
+        eff = (
+            _np.clip(arr, 0.0, 255.0)
+            if a == 0.0
+            else _np.clip(
+                arr * inv_a + _np.array([hr * a, hg * a, hb * a], dtype=_np.float32),
+                0.0,
+                255.0,
+            )
         )
         luma = 0.2126 * eff[:, 0] + 0.7152 * eff[:, 1] + 0.0722 * eff[:, 2]
         chroma = eff.max(axis=1) - eff.min(axis=1)
         c_srgb = eff / 255.0
         c_lin = _np.where(c_srgb <= 0.04045, c_srgb / 12.92, ((c_srgb + 0.055) / 1.055) ** 2.4)
         rel_y = 0.2126 * c_lin[:, 0] + 0.7152 * c_lin[:, 1] + 0.0722 * c_lin[:, 2]
-        p15, p20, p50, p85 = [float(v) for v in _np.percentile(luma, [15, 20, 50, 85])]
+        p20, p50 = [float(v) for v in _np.percentile(luma, [20, 50])]
         y15, y85 = [float(v) for v in _np.percentile(rel_y, [15, 85])]
         c50 = float(_np.median(chroma))
         deep_dark_ratio = float(_np.mean(luma < 100.0))
@@ -473,11 +485,11 @@ def analyze_backdrop_contrast(
                     bands.append((luma_2d[:mid, :], y_2d[:mid, :]))
                     bands.append((luma_2d[mid:, :], y_2d[mid:, :]))
                 for b_luma, b_y in bands:
-                    col_l = _np.median(b_luma, axis=0)
-                    col_y = _np.median(b_y, axis=0)
+                    col_ls = _np.median(b_luma, axis=0).tolist()
+                    col_ys = _np.median(b_y, axis=0).tolist()
                     for ci in range(0, cols - seg_w + 1):
-                        seg_l = float(_np.mean(col_l[ci : ci + seg_w]))
-                        seg_y = float(_np.mean(col_y[ci : ci + seg_w]))
+                        seg_l = sum(col_ls[ci : ci + seg_w]) / seg_w
+                        seg_y = sum(col_ys[ci : ci + seg_w]) / seg_w
                         if seg_l < worst_dark_seg_luma:
                             worst_dark_seg_luma = seg_l
                         if seg_y < worst_dark_seg_y:
@@ -537,10 +549,8 @@ def analyze_backdrop_contrast(
         lumas.sort()
         rel_ys.sort()
         chromas.sort()
-        p15 = _quantile_sorted(lumas, 0.15)
         p20 = _quantile_sorted(lumas, 0.20)
         p50 = _quantile_sorted(lumas, 0.50)
-        p85 = _quantile_sorted(lumas, 0.85)
         y15 = _quantile_sorted(rel_ys, 0.15)
         y85 = _quantile_sorted(rel_ys, 0.85)
         c50 = _quantile_sorted(chromas, 0.50)
@@ -642,6 +652,23 @@ def apply_dwm_per_pixel_alpha(widget: QWidget) -> bool:
         return False
 
 
+def _disable_win11_rounding(widget: QWidget):
+    if not supports_win11_native_chrome() or not shiboken6.isValid(widget) or _dwmapi is None:
+        return
+    try:
+        hwnd = int(widget.winId())
+        if hwnd:
+            pref = ctypes.c_int(1)  # DWMWCP_DONOTROUND
+            _dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(33),
+                ctypes.byref(pref),
+                wintypes.DWORD(ctypes.sizeof(pref)),
+            )
+    except Exception:
+        pass
+
+
 def apply_capture_exclusion(widget: QWidget, exclude: bool = True) -> bool:
     """
     调用 Windows SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)：
@@ -666,10 +693,10 @@ def _strip_word_punctuation(raw_token: str) -> str:
     if not raw_token:
         return ""
     # 若为成对括号包裹的算法表达式（如 O(1), O(N)），剥离外围逗号句号但保留闭括号
-    stripped_outer = re.sub(r"^[,.;:!?\"'“”‘’]+|[,.;:!?\"'“”‘’]+$", "", raw_token)
-    if re.fullmatch(r"[A-Za-z]+\([A-Za-z0-9_]+\)", stripped_outer):
+    stripped_outer = _RE_STRIP_OUTER_PUNCT.sub("", raw_token)
+    if _RE_CALL_EXPR.fullmatch(stripped_outer):
         return stripped_outer
-    cleaned = re.sub(r"^[^\w]+|[^\w]+$", "", raw_token)
+    cleaned = _RE_STRIP_NON_WORD.sub("", raw_token)
     if cleaned and any(c.isascii() and c.isalpha() for c in cleaned):
         return cleaned
     return ""
@@ -710,7 +737,7 @@ class VideoPlaybackController:
             return False
         try:
             prev_fg = int(_u32.GetForegroundWindow() or 0)
-            cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+            cur_tid = _k32.GetCurrentThreadId()
             tgt_tid = _u32.GetWindowThreadProcessId(target_hwnd, None)
             attached = False
             if tgt_tid and tgt_tid != cur_tid:
@@ -849,7 +876,7 @@ class InteractiveSubtitleText(QWidget):
 
     @staticmethod
     def _parse_qcolor(val: str) -> QColor:
-        m = re.match(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", val.strip())
+        m = _RE_RGBA_CSS.match(val.strip())
         if m:
             return QColor(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
         return QColor(val)
@@ -859,19 +886,35 @@ class InteractiveSubtitleText(QWidget):
             s = 1.0 if transparent_bg else 0.0
         else:
             s = max(0.0, min(1.0, float(strength)))
-        self._transparent_bg = bool(transparent_bg or s > 0.02)
+        new_trans = bool(transparent_bg or s > 0.02)
+        new_dark = bool(dark_halo)
+        if (
+            new_trans == self._transparent_bg
+            and abs(s - self._shadow_strength) <= 1e-6
+            and new_dark == self._dark_halo
+        ):
+            return
+        self._transparent_bg = new_trans
         self._shadow_strength = s
-        self._dark_halo = bool(dark_halo)
+        self._dark_halo = new_dark
         self.update()
 
     def set_underline_color(self, color: str):
-        self._underline_color = self._parse_qcolor(color)
+        parsed = self._parse_qcolor(color)
+        if parsed == self._underline_color:
+            return
+        self._underline_color = parsed
         self.update()
 
     def set_palette_colors(self, text_color: str, hover_text_color: str, hover_bg_color: str):
-        self._text_color = self._parse_qcolor(text_color)
-        self._hover_text_color = self._parse_qcolor(hover_text_color)
-        self._hover_bg_color = self._parse_qcolor(hover_bg_color)
+        tc = self._parse_qcolor(text_color)
+        hc = self._parse_qcolor(hover_text_color)
+        hb = self._parse_qcolor(hover_bg_color)
+        if tc == self._text_color and hc == self._hover_text_color and hb == self._hover_bg_color:
+            return
+        self._text_color = tc
+        self._hover_text_color = hc
+        self._hover_bg_color = hb
         self.update()
 
     def set_font_size(self, font_size_pt: float):
@@ -945,36 +988,36 @@ class InteractiveSubtitleText(QWidget):
         space_w = max(4.0, fm.horizontalAdvance(" "))
         line_h = fm.height()
 
-        tokens = [t for t in self._text.split() if t]
-        lines: List[List[Tuple[str, str, float]]] = []
+        tokens = self._text.split()
+        lines: List[Tuple[List[Tuple[str, str, float]], float]] = []
         cur_line: List[Tuple[str, str, float]] = []
         cur_w = 0.0
+        max_line_w = avail_w - 6
 
         for tok in tokens:
             tw = fm.horizontalAdvance(tok)
             step = tw if not cur_line else (space_w + tw)
-            if cur_line and (cur_w + step > avail_w - 6):
-                lines.append(cur_line)
+            if cur_line and (cur_w + step > max_line_w):
+                lines.append((cur_line, cur_w))
                 cur_line = [(tok, _strip_word_punctuation(tok), tw)]
                 cur_w = tw
             else:
                 cur_line.append((tok, _strip_word_punctuation(tok), tw))
                 cur_w += step
         if cur_line:
-            lines.append(cur_line)
+            lines.append((cur_line, cur_w))
 
         items: List[Dict[str, Any]] = []
         y = 2.0
-        for line in lines:
-            total_line_w = sum(item[2] for item in line) + space_w * max(0, len(line) - 1)
-            x = max(2.0, (avail_w - total_line_w) / 2.0) if self._align_center else 2.0
+        align_center = self._align_center
+        for line, total_line_w in lines:
+            x = max(2.0, (avail_w - total_line_w) / 2.0) if align_center else 2.0
             for tok, clean, tw in line:
-                rect = QRectF(x, y, tw, line_h)
                 items.append(
                     {
                         "raw": tok,
                         "clean": clean,
-                        "rect": rect,
+                        "rect": QRectF(x, y, tw, line_h),
                     }
                 )
                 x += tw + space_w
@@ -984,7 +1027,13 @@ class InteractiveSubtitleText(QWidget):
         return items, total_h
 
     def measure_height_for_width(self, avail_w: int) -> int:
-        _, h = self._compute_layout_items(avail_w)
+        # 纯只读缓存命中：严禁修改任何布局缓存或调用 setFixedHeight
+        if not self._text:
+            return 24
+        norm_w = max(80, int(avail_w))
+        if norm_w == self._cached_width and self._word_items is not None:
+            return self._cached_height
+        _, h = self._compute_layout_items(norm_w)
         return h
 
     def _relayout(self, avail_w: int):
@@ -1017,7 +1066,10 @@ class InteractiveSubtitleText(QWidget):
             if not item["clean"]:
                 continue
             r: QRectF = item["rect"]
-            if r.adjusted(-2.5, -2.5, 2.5, 2.5).contains(px, py):
+            if (
+                r.left() - 2.5 <= px <= r.right() + 2.5
+                and r.top() - 2.5 <= py <= r.bottom() + 2.5
+            ):
                 return idx
         return -1
 
@@ -1122,15 +1174,17 @@ class InteractiveSubtitleText(QWidget):
                     self._shadow_strength,
                     self._dark_halo,
                 )
+        hovered_idx = self._hovered_idx
+        pressed_idx = self._pressed_idx
+        painter.setPen(self._text_color)
         for idx, item in enumerate(self._word_items):
             r: QRectF = item["rect"]
-            is_active = (idx == self._hovered_idx or idx == self._pressed_idx)
-            if is_active:
+            if idx == hovered_idx or idx == pressed_idx:
                 painter.setPen(self._hover_text_color)
                 painter.drawText(r, flags, item["raw"])
                 painter.fillRect(QRectF(r.left(), r.bottom() - 1.5, r.width(), 2.0), self._underline_color)
-            else:
                 painter.setPen(self._text_color)
+            else:
                 painter.drawText(r, flags, item["raw"])
 
 
@@ -1146,20 +1200,37 @@ class _ShadowLabel(QLabel):
         self._text_color: Optional[QColor] = None
 
     def set_text_color(self, color: str):
-        self._text_color = InteractiveSubtitleText._parse_qcolor(color)
+        parsed = InteractiveSubtitleText._parse_qcolor(color)
+        if parsed == self._text_color:
+            return
+        self._text_color = parsed
         self.update()
 
     def set_shadow_enabled(self, enabled: bool):
-        self._shadow_enabled = bool(enabled)
-        self._shadow_strength = 1.0 if enabled else 0.0
+        en = bool(enabled)
+        s = 1.0 if en else 0.0
+        if en == self._shadow_enabled and abs(s - self._shadow_strength) <= 1e-6:
+            return
+        self._shadow_enabled = en
+        self._shadow_strength = s
         self.update()
 
     def set_transparent_bg(self, val: bool, strength: Optional[float] = None, dark_halo: bool = True):
         s = (1.0 if val else 0.0) if strength is None else max(0.0, min(1.0, float(strength)))
+        new_en = (s > 0.02)
+        new_trans = bool(val or new_en)
+        new_dark = bool(dark_halo)
+        if (
+            abs(s - self._shadow_strength) <= 1e-6
+            and new_en == self._shadow_enabled
+            and new_trans == self._transparent_bg
+            and new_dark == self._dark_halo
+        ):
+            return
         self._shadow_strength = s
-        self._shadow_enabled = (s > 0.02)
-        self._transparent_bg = bool(val or s > 0.02)
-        self._dark_halo = bool(dark_halo)
+        self._shadow_enabled = new_en
+        self._transparent_bg = new_trans
+        self._dark_halo = new_dark
         self.update()
 
     def paintEvent(self, event):
@@ -1300,7 +1371,7 @@ class _TranscriptRowWidget(QFrame):
         self._clickable_row = clickable_row
         changed = False
         norm_ts = ts_str or "--:--"
-        if norm_ts != getattr(self, "_ts_str", ""):
+        if norm_ts != self._ts_str:
             self._ts_str = norm_ts
             self.ts_label.setText(norm_ts)
             changed = True
@@ -1308,13 +1379,14 @@ class _TranscriptRowWidget(QFrame):
             self._en_text = en_text
             self.en_widget.set_text(en_text)
             changed = True
-        if cn_text != self._cn_text:
+        cn_changed = cn_text != self._cn_text
+        cur_changed = is_current != self._is_current
+        if cn_changed:
             self._cn_text = cn_text
             self.cn_label.setText(cn_text or "正在翻译...")
-            self._apply_cn_style(cn_text, is_current)
             self.cn_label.show()
             changed = True
-        if is_current != self._is_current:
+        if cur_changed:
             self._is_current = is_current
             self.en_widget.set_palette_colors(
                 "#1C1C1C" if is_current else "#2E2E2E",
@@ -1322,9 +1394,10 @@ class _TranscriptRowWidget(QFrame):
                 "rgba(129, 109, 112, 255)",
             )
             self._apply_ts_style(is_current)
-            self._apply_cn_style(self._cn_text, is_current)
             self.update()
             changed = True
+        if cn_changed or cur_changed:
+            self._apply_cn_style(self._cn_text, self._is_current)
         return changed
 
     def _on_word_clicked(self, word: str, pos: QPoint):
@@ -1381,14 +1454,7 @@ class _HudStylePopover(QFrame):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if supports_win11_native_chrome() and shiboken6.isValid(self) and _dwmapi is not None:
-            try:
-                hwnd = int(self.winId())
-                if hwnd:
-                    pref = ctypes.c_int(1)
-                    _dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(33), ctypes.byref(pref), wintypes.DWORD(ctypes.sizeof(pref)))
-            except Exception:
-                pass
+        _disable_win11_rounding(self)
         apply_capture_exclusion(self, True)
 
     def paintEvent(self, event):
@@ -1594,35 +1660,30 @@ class _HudStylePopover(QFrame):
         self.text_opacity_val_lbl.setText(f"{v}%")
         self.text_opacity_changed.emit(v)
 
-    def _on_lang_clicked(self, key: str):
-        for k, b in self._lang_btns.items():
+    @staticmethod
+    def _set_btn_group_checked(btns: Dict[str, QPushButton], active_key: str):
+        for k, b in btns.items():
             b.blockSignals(True)
-            b.setChecked(k == key)
+            b.setChecked(k == active_key)
             b.blockSignals(False)
+
+    def _on_lang_clicked(self, key: str):
+        self._set_btn_group_checked(self._lang_btns, key)
         self.display_lang_changed.emit(key)
         self.settings_commit_requested.emit()
 
     def _on_width_clicked(self, key: str):
-        for k, b in self._width_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == key)
-            b.blockSignals(False)
+        self._set_btn_group_checked(self._width_btns, key)
         self.width_preset_changed.emit(key)
         self.settings_commit_requested.emit()
 
     def _on_theme_clicked(self, key: str):
-        for k, b in self._theme_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == key)
-            b.blockSignals(False)
+        self._set_btn_group_checked(self._theme_btns, key)
         self.hud_theme_changed.emit(key)
         self.settings_commit_requested.emit()
 
     def _on_weight_clicked(self, key: str):
-        for k, b in self._weight_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == key)
-            b.blockSignals(False)
+        self._set_btn_group_checked(self._weight_btns, key)
         self.font_weight_changed.emit(key)
         self.settings_commit_requested.emit()
 
@@ -1661,25 +1722,10 @@ class _HudStylePopover(QFrame):
                 self.bili_btn.setText("B站扫码")
             self._apply_bili_link_style(has_auth)
 
-        for k, b in self._lang_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == lang)
-            b.blockSignals(False)
-
-        for k, b in self._width_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == wp)
-            b.blockSignals(False)
-
-        for k, b in self._theme_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == ht)
-            b.blockSignals(False)
-
-        for k, b in self._weight_btns.items():
-            b.blockSignals(True)
-            b.setChecked(k == fw)
-            b.blockSignals(False)
+        self._set_btn_group_checked(self._lang_btns, lang)
+        self._set_btn_group_checked(self._width_btns, wp)
+        self._set_btn_group_checked(self._theme_btns, ht)
+        self._set_btn_group_checked(self._weight_btns, fw)
 
         if not auto_follow and isinstance(user_pos, (list, tuple)) and len(user_pos) == 2:
             self.pos_hint_lbl.setText(f"位置: 固定 ({int(user_pos[0])}, {int(user_pos[1])})")
@@ -1728,14 +1774,7 @@ class _BilibiliLoginDialog(QFrame):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if supports_win11_native_chrome() and shiboken6.isValid(self) and _dwmapi is not None:
-            try:
-                hwnd = int(self.winId())
-                if hwnd:
-                    pref = ctypes.c_int(1)
-                    _dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(33), ctypes.byref(pref), wintypes.DWORD(ctypes.sizeof(pref)))
-            except Exception:
-                pass
+        _disable_win11_rounding(self)
         apply_capture_exclusion(self, True)
 
     def closeEvent(self, event):
@@ -1997,8 +2036,8 @@ class _HudTopBar(QWidget):
     def paintEvent(self, event):
         if self._show_dock and self._dock_alpha > 0.02:
             btn_rect = QRect()
-            for child in self.findChildren(QWidget):
-                if child.parent() is self and child.isVisible() and not isinstance(child, QLabel):
+            for child in self.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
+                if child.isVisible() and not isinstance(child, QLabel):
                     r = child.geometry()
                     btn_rect = r if btn_rect.isNull() else btn_rect.united(r)
             if not btn_rect.isNull():
@@ -2162,6 +2201,7 @@ class BilingualSubtitleWindow(QWidget):
     custom_region_selected = Signal(int, int, int, int)
     custom_region_cleared = Signal()
     clear_requested = Signal()
+    realign_requested = Signal()
     transcript_item_activated = Signal(int)
     seek_relative_requested = Signal(float)
     bilibili_auth_changed = Signal()
@@ -2203,7 +2243,10 @@ class BilingualSubtitleWindow(QWidget):
         self._hud_hovered: bool = False
         self._custom_region_active: bool = False
         self._region_selector: Optional[_SubtitleRegionSelectorOverlay] = None
-        self._hud_theme: str = str(DEFAULT_HUD_SETTINGS["hud_theme"])
+        self._cn_br_cache: Tuple[Optional[Tuple[str, float, str]], QRectF] = (None, QRectF())
+        self._plate_path_cache: Tuple[Optional[Tuple[Any, ...]], Optional[QPainterPath]] = (None, None)
+        self._last_cn_qss: str = ""
+        self._last_cn_font_sig: Optional[Tuple[int, str]] = None
 
         self._active_en: str = ""
         self._active_cn: str = ""
@@ -2213,6 +2256,8 @@ class BilingualSubtitleWindow(QWidget):
         self._target_hwnd: int = 0
         self._last_follow_anchor: Optional[Tuple[int, int]] = None
         self._hud_target_rect: Optional[QRect] = None
+        self._latest_native_box: Optional[Tuple[int, int, int, int]] = None
+        self._latest_player_box: Optional[Tuple[int, int, int, int]] = None
         self._user_scroll_locked: bool = False
         self._programmatic_scroll: bool = False
         self._current_mode: str = "ocr"
@@ -2390,8 +2435,8 @@ class BilingualSubtitleWindow(QWidget):
             label="",
             bg_color="",
         )
-        self.hud_pin_btn.setToolTip("归位：自动贴合字幕位置（拖动字幕舱后可点此恢复）")
-        self.hud_pin_btn.clicked.connect(self._toggle_auto_follow)
+        self.hud_pin_btn.setToolTip("归位：立即对齐视频字幕底部位置")
+        self.hud_pin_btn.clicked.connect(lambda: self._realign_hud_position(emit_engine=True))
         hud_top.addWidget(self.hud_pin_btn)
 
         self.hud_pause_btn = VectorIconButton(
@@ -2848,15 +2893,7 @@ class BilingualSubtitleWindow(QWidget):
             return
         if getattr(self, "_use_dwm_glass", False):
             apply_dwm_per_pixel_alpha(self)
-        if not supports_win11_native_chrome() or _dwmapi is None:
-            return
-        try:
-            hwnd = int(self.winId())
-            if hwnd:
-                pref = ctypes.c_int(1)  # DWMWCP_DONOTROUND
-                _dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), wintypes.DWORD(33), ctypes.byref(pref), wintypes.DWORD(ctypes.sizeof(pref)))
-        except Exception:
-            pass
+        _disable_win11_rounding(self)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2915,7 +2952,7 @@ class BilingualSubtitleWindow(QWidget):
             if self.isVisible():
                 enforce_window_topmost(self, activate=False)
 
-    def hideEvent(self, event):
+    def _stop_all_timers_and_notice(self):
         self._hud_anim_timer.stop()
         self._hud_theme_timer.stop()
         self._hover_hide_timer.stop()
@@ -2931,25 +2968,14 @@ class BilingualSubtitleWindow(QWidget):
         if hasattr(self, "hud_notice_label"):
             self.hud_notice_label.setText("")
             self.hud_notice_label.hide()
+
+    def hideEvent(self, event):
+        self._stop_all_timers_and_notice()
         super().hideEvent(event)
 
     def closeEvent(self, event):
-        self._hud_anim_timer.stop()
-        self._hud_theme_timer.stop()
-        self._hover_hide_timer.stop()
-        self._hud_top_fade_timer.stop()
-        self._dwm_post_paint_timer.stop()
-        self._proximity_timer.stop()
-        self._deferred_backdrop_timer.stop()
-        self._backdrop_timer.stop()
-        self._hist_batch_timer.stop()
+        self._stop_all_timers_and_notice()
         self._hist_batch_data = None
-        self._notice_timer.stop()
-        if hasattr(self, "_topmost_guard_timer"):
-            self._topmost_guard_timer.stop()
-        if hasattr(self, "hud_notice_label"):
-            self.hud_notice_label.setText("")
-            self.hud_notice_label.hide()
         self._hud_hovered = False
         self._hud_top_reveal = 0.0
         self._selecting_region = False
@@ -3007,6 +3033,23 @@ class BilingualSubtitleWindow(QWidget):
         en_box = en_box.adjusted(0, -3, 0, 3).intersected(self.rect())
         return en_box if en_box.width() > 4 and en_box.height() > 2 else None
 
+    def _measure_cn_bounding_rect(self, cn_w: float) -> QRectF:
+        text = self.hud_cn_label.text()
+        font = self.hud_cn_label.font()
+        norm_w = max(40.0, float(cn_w))
+        key = (text, round(norm_w, 2), font.key())
+        cached_key, cached_br = self._cn_br_cache
+        if cached_key == key:
+            return cached_br
+        fm = QFontMetricsF(font)
+        br = fm.boundingRect(
+            QRectF(0.0, 0.0, norm_w, 400.0),
+            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter),
+            text,
+        )
+        self._cn_br_cache = (key, br)
+        return br
+
     def _compute_cn_sample_local_rect(self) -> Optional[QRect]:
         if not (
             hasattr(self, "hud_cn_label")
@@ -3017,12 +3060,7 @@ class BilingualSubtitleWindow(QWidget):
             return None
         cn_tl = self.hud_cn_label.mapTo(self, QPoint(0, 0))
         cn_box = QRect(cn_tl, self.hud_cn_label.size())
-        fm = QFontMetricsF(self.hud_cn_label.font())
-        br = fm.boundingRect(
-            QRectF(0, 0, max(40.0, float(cn_box.width())), 400.0),
-            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter),
-            self.hud_cn_label.text(),
-        )
+        br = self._measure_cn_bounding_rect(float(cn_box.width()))
         span_w = min(cn_box.width(), max(24, int(round(br.width())) + 28))
         cx = cn_box.center().x()
         out = QRect(cx - span_w // 2, cn_box.top(), span_w, cn_box.height()).adjusted(0, -3, 0, 3).intersected(self.rect())
@@ -3105,16 +3143,7 @@ class BilingualSubtitleWindow(QWidget):
         return res[0]
 
     def _sample_underlying_bg_luma(self) -> Optional[float]:
-        samples = self._sample_underlying_bg_rgb()
-        if samples is None:
-            return None
-        if _np is not None and hasattr(samples, "shape"):
-            if samples.size == 0:
-                return None
-            luma = 0.299 * samples[:, 0] + 0.587 * samples[:, 1] + 0.114 * samples[:, 2]
-            return float(_np.median(luma))
-        lumas = sorted(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in samples)
-        return float(lumas[len(lumas) // 2]) if lumas else None
+        return _median_luma_bt601(self._sample_underlying_bg_rgb())
 
     @staticmethod
     def _unpack_grid_res(res: Optional[Tuple[Any, ...]]) -> Optional[Tuple[Any, Tuple[int, int], float, Tuple[float, float, float]]]:
@@ -3368,10 +3397,12 @@ class BilingualSubtitleWindow(QWidget):
         need_h = self._measure_hud_height_for_width(self.width())
         base_h = self._hud_base_height()
         pad = getattr(self, "_dwm_pad_h", 0)
-        if need_h > base_h or abs(base_h - need_h) >= 2:
+        if need_h > base_h or abs(base_h - need_h) >= 4:
             if self._last_follow_anchor is not None and self._auto_follow:
                 anchor_bottom = self.y() + base_h
-                new_y = max(4, anchor_bottom - need_h)
+                screen = self.screen() or QApplication.primaryScreen()
+                avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 800)
+                new_y = max(avail.top() + 4, min(avail.bottom() - need_h - pad - 4, anchor_bottom - need_h))
                 self.setGeometry(self.x(), new_y, self.width(), need_h + pad)
             else:
                 self.resize(self.width(), need_h + pad)
@@ -3488,18 +3519,14 @@ class BilingualSubtitleWindow(QWidget):
         return fused.simplified()
 
     @staticmethod
-    def _draw_fused_stepped_plate(
+    def _draw_plate_path(
         painter: QPainter,
-        line_rects: List[QRectF],
+        path: Optional[QPainterPath],
         is_dark: bool,
-        bounds: QRectF,
         opacity: float = 1.0,
     ):
         op = max(0.0, min(1.0, float(opacity)))
-        if op <= 0.02:
-            return
-        path = BilingualSubtitleWindow._build_fused_stepped_plate_path(line_rects, bounds, radius=5.0)
-        if path is None or path.isEmpty():
+        if op <= 0.02 or path is None or path.isEmpty():
             return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -3527,6 +3554,20 @@ class BilingualSubtitleWindow(QWidget):
         painter.setPen(QPen(border_col, 1.0))
         painter.drawPath(path)
         painter.restore()
+
+    @staticmethod
+    def _draw_fused_stepped_plate(
+        painter: QPainter,
+        line_rects: List[QRectF],
+        is_dark: bool,
+        bounds: QRectF,
+        opacity: float = 1.0,
+    ):
+        op = max(0.0, min(1.0, float(opacity)))
+        if op <= 0.02:
+            return
+        path = BilingualSubtitleWindow._build_fused_stepped_plate_path(line_rects, bounds, radius=5.0)
+        BilingualSubtitleWindow._draw_plate_path(painter, path, is_dark, opacity=op)
 
     def _compute_en_line_plate_rects(self) -> List[QRectF]:
         if not (hasattr(self, "hud_en_widget") and self.hud_en_widget.isVisible() and self.hud_en_widget.height() > 2):
@@ -3557,12 +3598,7 @@ class BilingualSubtitleWindow(QWidget):
         tl = self.hud_cn_label.mapTo(self, QPoint(0, 0))
         cn_w = float(self.hud_cn_label.width())
         cn_h = float(self.hud_cn_label.height())
-        fm = QFontMetricsF(self.hud_cn_label.font())
-        br = fm.boundingRect(
-            QRectF(0.0, 0.0, max(40.0, cn_w), 400.0),
-            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter),
-            self.hud_cn_label.text(),
-        )
+        br = self._measure_cn_bounding_rect(cn_w)
         span_w = min(cn_w, max(24.0, float(br.width()) + 4.0))
         span_h = min(cn_h, max(16.0, float(br.height())))
         cx = float(tl.x()) + cn_w / 2.0
@@ -3601,13 +3637,18 @@ class BilingualSubtitleWindow(QWidget):
                             else bool(getattr(self, "_auto_plate_is_dark", False))
                         )
                         plate_op = max(0, min(100, int(self._bg_opacity_pct))) / 100.0
-                        self._draw_fused_stepped_plate(
-                            painter,
-                            plate_lines,
-                            plate_dark,
-                            draw_rect,
-                            opacity=plate_op,
-                        )
+                        if plate_op > 0.02:
+                            plate_key = (
+                                tuple((r.x(), r.y(), r.width(), r.height()) for r in plate_lines),
+                                (draw_rect.x(), draw_rect.y(), draw_rect.width(), draw_rect.height()),
+                            )
+                            cached_key, cached_path = self._plate_path_cache
+                            if cached_key == plate_key:
+                                plate_path = cached_path
+                            else:
+                                plate_path = self._build_fused_stepped_plate_path(plate_lines, draw_rect, radius=5.0)
+                                self._plate_path_cache = (plate_key, plate_path)
+                            self._draw_plate_path(painter, plate_path, plate_dark, opacity=plate_op)
             else:
                 painter.setPen(QPen(QColor(LEXICON_THEME["border"]), 1.5))
                 painter.setBrush(QColor(249, 248, 246, 255))
@@ -3660,6 +3701,7 @@ class BilingualSubtitleWindow(QWidget):
         self._hud_top_fade_timer.stop()
         self._hover_hide_timer.stop()
         self._hud_theme_timer.stop()
+        self._deferred_backdrop_timer.stop()
         self._dwm_post_paint_timer.stop()
         self._hist_batch_timer.stop()
         self._hist_batch_data = None
@@ -3882,13 +3924,63 @@ class BilingualSubtitleWindow(QWidget):
         if self._style_popover is not None:
             self._style_popover.sync_state(self.get_hud_settings())
 
+    def _is_sane_player_box(self, player_box: Optional[Tuple[int, int, int, int]]) -> bool:
+        if not player_box or len(player_box) != 4:
+            return False
+        px, py, pw, ph = player_box
+        if pw < 200 or ph < 140:
+            return False
+        cx = px + pw // 2
+        cy = py + ph // 2
+        screen = QApplication.screenAt(QPoint(cx, cy)) or self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 800)
+        if (py + ph) < avail.top() + int(avail.height() * 0.25):
+            return False
+        if py > avail.bottom() - int(avail.height() * 0.12):
+            return False
+        return True
+
+    def _realign_hud_position(self, emit_engine: bool = True):
+        """一键归位：无论当前是否开启自动跟随，立即解除锁定并对齐至视频底部（或屏幕底部居中），同时通知引擎重扫 UIA。"""
+        self._hud_anim_timer.stop()
+        self._auto_follow = True
+        self._hud_user_pos = None
+        self._last_follow_anchor = None
+        if self._view_mode == MODE_INPLACE_HUD:
+            moved = False
+            if self._current_mode != "transcript" and self._latest_native_box is not None:
+                self._follow_native_box(self._latest_native_box)
+                moved = True
+            elif self._is_sane_player_box(self._latest_player_box):
+                self._follow_player_box(self._latest_player_box)
+                moved = True
+            if not moved:
+                screen = self.screen() or QApplication.primaryScreen()
+                avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 800)
+                preset_max = HUD_WIDTH_PRESETS.get(getattr(self, "_width_preset", "medium"), 780)
+                target_w = max(540, min(preset_max, avail.width() - 16))
+                target_h = self._measure_hud_height_for_width(target_w)
+                pad = getattr(self, "_dwm_pad_h", 0)
+                tx = max(avail.left() + 4, min(avail.right() - target_w - 4, avail.center().x() - target_w // 2))
+                ty = max(avail.top() + 4, avail.bottom() - target_h - pad - 54)
+                rect = QRect(tx, ty, target_w, target_h + pad)
+                self._hud_target_rect = rect
+                self._last_follow_anchor = (rect.center().x(), rect.center().y())
+                self.setGeometry(rect)
+        self._update_pin_indicator()
+        self._force_hud_full_repaint(flush_dwm=True)
+        self._save_hud_settings()
+        if self._style_popover is not None:
+            self._style_popover.sync_state(self.get_hud_settings())
+        if emit_engine:
+            self.realign_requested.emit()
+
     def _toggle_auto_follow(self):
-        self._auto_follow = not self._auto_follow
-        if self._auto_follow:
-            self._hud_user_pos = None
-            self._last_follow_anchor = None
-        else:
-            self._hud_user_pos = self.pos()
+        if not self._auto_follow:
+            self._realign_hud_position(emit_engine=True)
+            return
+        self._auto_follow = False
+        self._hud_user_pos = self.pos()
         self._update_pin_indicator()
         self._force_hud_full_repaint(flush_dwm=True)
         self._save_hud_settings()
@@ -4001,9 +4093,7 @@ class BilingualSubtitleWindow(QWidget):
         self._update_pin_indicator()
         self._apply_hud_appearance(resize_now=True)
         self._apply_hud_width_preset()
-        self._save_hud_settings()
-        if self._style_popover is not None:
-            self._style_popover.sync_state(self.get_hud_settings())
+        self._realign_hud_position(emit_engine=True)
 
     def _is_dark_hud_foreground(self) -> bool:
         """自动模式下按真实背后画面/托板极性反相；锁定墨黑/暖米纸时严格遵循用户所选主题。"""
@@ -4064,25 +4154,32 @@ class BilingualSubtitleWindow(QWidget):
         if self._display_lang == "cn_only":
             cn_px += 2
         fw = getattr(self, "_font_weight", "normal")
+        font_sig = (cn_px, fw)
+        if font_sig != self._last_cn_font_sig:
+            if fw == "light":
+                cn_f = QFont()
+                cn_f.setFamilies(["Microsoft YaHei UI Light", "Segoe UI Light", "Microsoft YaHei UI"])
+                cn_f.setPixelSize(cn_px)
+                cn_f.setWeight(QFont.Weight.Light)
+            elif fw == "bold":
+                cn_f = _make_ui_font(10.0, weight=QFont.Weight.Bold)
+                cn_f.setPixelSize(cn_px)
+            else:
+                cn_f = _make_ui_font(10.0, weight=QFont.Weight.Normal)
+                cn_f.setPixelSize(cn_px)
+            self.hud_cn_label.setFont(cn_f)
+            self._last_cn_font_sig = font_sig
         if fw == "light":
-            cn_f = QFont()
-            cn_f.setFamilies(["Microsoft YaHei UI Light", "Segoe UI Light", "Microsoft YaHei UI"])
-            cn_f.setPixelSize(cn_px)
-            cn_f.setWeight(QFont.Weight.Light)
             cn_css = "font-family: 'Microsoft YaHei UI Light', 'Segoe UI Light', 'Microsoft YaHei UI'; font-weight: 300;"
         elif fw == "bold":
-            cn_f = _make_ui_font(10.0, weight=QFont.Weight.Bold)
-            cn_f.setPixelSize(cn_px)
             cn_css = "font-weight: 700;"
         else:
-            cn_f = _make_ui_font(10.0, weight=QFont.Weight.Normal)
-            cn_f.setPixelSize(cn_px)
             cn_css = "font-weight: 400;"
-        self.hud_cn_label.setFont(cn_f)
         self.hud_cn_label.set_text_color(cn_col_str)
-        self.hud_cn_label.setStyleSheet(
-            f"color: {cn_col_str}; font-size: {cn_px}px; {cn_css} background: transparent; border: none;"
-        )
+        cn_qss = f"color: {cn_col_str}; font-size: {cn_px}px; {cn_css} background: transparent; border: none;"
+        if cn_qss != self._last_cn_qss:
+            self._last_cn_qss = cn_qss
+            self.hud_cn_label.setStyleSheet(cn_qss)
 
     def _apply_hud_theme_chrome(self):
         # 悬停控制条始终带有紧凑暗色衬底（_HudTopBar dock），按键固定采用高对比亮色确保任何背景下清晰可点
@@ -4216,23 +4313,17 @@ class BilingualSubtitleWindow(QWidget):
                 self._force_hud_full_repaint(flush_dwm=True)
 
     def _refresh_hud_text_visibility(self):
-        has_en = bool(self._active_en)
         has_cn = bool(self._active_cn)
         if self._display_lang == "en_only":
-            self.hud_en_widget.show()
-            self.hud_cn_label.hide()
+            show_en, show_cn = True, False
         elif self._display_lang == "cn_only":
-            if has_cn:
-                self.hud_en_widget.hide()
-                self.hud_cn_label.show()
-            else:
-                self.hud_en_widget.show()
-                self.hud_cn_label.hide()
+            show_en, show_cn = (False, True) if has_cn else (True, False)
         else:
-            self.hud_en_widget.show()
-            self.hud_cn_label.setVisible(has_cn)
-        if not has_en and self._display_lang == "cn_only" and has_cn:
-            self.hud_en_widget.hide()
+            show_en, show_cn = True, has_cn
+        if self.hud_en_widget.isHidden() == show_en:
+            self.hud_en_widget.setVisible(show_en)
+        if self.hud_cn_label.isHidden() == show_cn:
+            self.hud_cn_label.setVisible(show_cn)
 
     def set_hud_font_size(self, pt: float):
         self._font_size_pt = max(10.0, min(22.0, float(pt)))
@@ -4278,16 +4369,11 @@ class BilingualSubtitleWindow(QWidget):
         target_w = max(540, preset_w)
         target_h = self._measure_hud_height_for_width(target_w)
         pad = getattr(self, "_dwm_pad_h", 0)
-        if self._auto_follow:
-            cx = self.geometry().center().x()
-            bot = self.y() + self._hud_base_height()
-            tx = max(avail.left() + 4, min(avail.right() - target_w - 4, cx - target_w // 2))
-            ty = max(avail.top() + 4, min(avail.bottom() - target_h - pad - 4, bot - target_h))
-        else:
-            cx = self.geometry().center().x()
-            bot = self.y() + self._hud_base_height()
-            tx = max(avail.left() + 4, min(avail.right() - target_w - 4, cx - target_w // 2))
-            ty = max(avail.top() + 4, min(avail.bottom() - target_h - pad - 4, bot - target_h))
+        cx = self.geometry().center().x()
+        bot = self.y() + self._hud_base_height()
+        tx = max(avail.left() + 4, min(avail.right() - target_w - 4, cx - target_w // 2))
+        ty = max(avail.top() + 4, min(avail.bottom() - target_h - pad - 4, bot - target_h))
+        if not self._auto_follow:
             self._hud_user_pos = QPoint(tx, ty)
         self._hud_anim_timer.stop()
         self.setGeometry(tx, ty, target_w, target_h + pad)
@@ -4334,13 +4420,13 @@ class BilingualSubtitleWindow(QWidget):
         hover_bg = "rgba(249,248,246,18)" if dark_fg else "rgba(28,28,28,12)"
         if self._auto_follow:
             self.hud_pin_btn.set_palette(active_col, active_hover, hover_bg)
-            self.hud_pin_btn.setToolTip("自动贴合原生字幕位置：已开启（拖动后可点此恢复）")
+            self.hud_pin_btn.setToolTip("归位：立即对齐视频字幕底部位置")
             if hasattr(self, "con_pin_btn"):
                 self.con_pin_btn.set_palette(LEXICON_THEME["text"], LEXICON_THEME["mauve"], LEXICON_THEME["hover_bg"])
                 self.con_pin_btn.setToolTip("自动贴合位置：已开启")
         else:
-            self.hud_pin_btn.set_palette(muted_col, muted_col, hover_bg)
-            self.hud_pin_btn.setToolTip("当前为固定位置（点击恢复自动贴合原生字幕）")
+            self.hud_pin_btn.set_palette(muted_col, active_col, hover_bg)
+            self.hud_pin_btn.setToolTip("当前为固定位置（点击立即归位并恢复自动贴合）")
             if hasattr(self, "con_pin_btn"):
                 self.con_pin_btn.set_palette("#6B7280", "#6B7280", LEXICON_THEME["hover_bg"])
                 self.con_pin_btn.setToolTip("当前为固定位置（点击恢复自动贴合）")
@@ -4725,7 +4811,13 @@ class BilingualSubtitleWindow(QWidget):
             max(target_rect.height(), min_content_h),
         )
         self.setGeometry(step_rect)
-        if step_rect != eff_target and step_rect != cur:
+        pad_settled = (
+            abs(step_rect.x() - eff_target.x()) <= 1
+            and abs(step_rect.y() - eff_target.y()) <= 1
+            and abs(step_rect.width() - eff_target.width()) <= 1
+            and abs(step_rect.height() - eff_target.height()) <= 4
+        )
+        if not pad_settled and step_rect != cur:
             if not self._hud_anim_timer.isActive():
                 self._hud_anim_timer.start()
         else:
@@ -4802,6 +4894,8 @@ class BilingualSubtitleWindow(QWidget):
         """当用户关闭 YouTube 原生 CC 字幕时，依据播放器矩形在底部居中位置自动悬浮对齐。"""
         if self._view_mode != MODE_INPLACE_HUD or not self._auto_follow or self._dragging or self._resizing:
             return
+        if not self._is_sane_player_box(player_box):
+            return
         px, py, pw, ph = player_box
         center_x = px + pw // 2
         bottom_y = py + ph
@@ -4810,9 +4904,7 @@ class BilingualSubtitleWindow(QWidget):
 
         preset = getattr(self, "_width_preset", "medium")
         preset_max = HUD_WIDTH_PRESETS.get(preset, 780)
-        if preset == "wide":
-            target_w = max(540, min(preset_max, avail.width() - 16))
-        elif preset == "narrow":
+        if preset in ("wide", "narrow"):
             target_w = max(540, min(preset_max, avail.width() - 16))
         else:
             target_w = max(540, min(preset_max, min(pw + 40, avail.width() - 16)))
@@ -4836,7 +4928,7 @@ class BilingualSubtitleWindow(QWidget):
         dx = abs(target_rect.center().x() - cur.center().x())
         dy = abs((cur.y() + cur_base_h) - (ty + target_h))
         if dx < 24 and dy < 24:
-            if target_h > cur_base_h or abs(target_h - cur_base_h) >= 8 or abs(target_w - cur.width()) >= 24:
+            if target_h > cur_base_h or abs(target_h - cur_base_h) >= 12 or abs(target_w - cur.width()) >= 24:
                 self._hud_anim_timer.stop()
                 self._hud_target_rect = target_rect
                 self._last_follow_anchor = (target_rect.center().x(), target_rect.center().y())
@@ -4863,10 +4955,19 @@ class BilingualSubtitleWindow(QWidget):
                 self._last_snapshot_seq = seq_i
         prev_size = self.size()
         top_vis = self.hud_top_widget.isVisible()
+        prev_en_text = self.hud_en_widget._text
+        prev_con_en_text = self.con_active_en._text
+        prev_cn_text = self.hud_cn_label.text()
+        prev_status_text = self.hud_status_label.text()
+        prev_status_vis = not self.hud_status_label.isHidden()
+        prev_back_vis = not self.hud_back2_btn.isHidden()
+        prev_en_vis = not self.hud_en_widget.isHidden()
+        prev_cn_vis = not self.hud_cn_label.isHidden()
+        prev_focus_vis = not self.live_focus_box.isHidden()
         prev_hud_snap = (
-            getattr(self.hud_en_widget, "_text", ""),
-            self.hud_cn_label.text(),
-            self.hud_status_label.text() if top_vis else "",
+            prev_en_text,
+            prev_cn_text,
+            prev_status_text if top_vis else "",
             self._active_en,
             self._active_cn,
             len(self._row_widgets),
@@ -4892,34 +4993,47 @@ class BilingualSubtitleWindow(QWidget):
             self._latest_title = ""
 
         # 刷新模式状态（保持期刊标题清爽，不再在标题旁堆积影片名徽章；B站登录按钮仅在登录态变更/展开时刷新，避免每帧查 SQLite）
+        if self.con_mode_badge.text():
+            self.con_mode_badge.setText("")
+        if not self.con_mode_badge.isHidden():
+            self.con_mode_badge.hide()
         if mode == "transcript":
             self._status_notice = ""
             if getattr(self, "_custom_region_active", False):
                 self._custom_region_active = False
                 self._apply_hud_theme_chrome()
             mm, ss = divmod(max(0, int(playback_sec)), 60)
-            self.con_mode_badge.setText("")
-            self.con_mode_badge.hide()
-            self.hud_back2_btn.show()
-            self.hud_fwd2_btn.show()
-            self.hud_status_label.setText(f"{mm:02d}:{ss:02d}")
-            self.hud_status_label.show()
+            status_txt = f"{mm:02d}:{ss:02d}"
+            if self.hud_back2_btn.isHidden():
+                self.hud_back2_btn.show()
+            if self.hud_fwd2_btn.isHidden():
+                self.hud_fwd2_btn.show()
+            if prev_status_text != status_txt:
+                self.hud_status_label.setText(status_txt)
+            if not prev_status_vis:
+                self.hud_status_label.show()
         else:
             if self._status_notice:
-                self.hud_status_label.setText(self._status_notice)
-                self.hud_status_label.show()
+                if prev_status_text != self._status_notice:
+                    self.hud_status_label.setText(self._status_notice)
+                if not prev_status_vis:
+                    self.hud_status_label.show()
             else:
-                self.hud_status_label.setText("")
-                self.hud_status_label.hide()
-            self.con_mode_badge.setText("")
-            self.con_mode_badge.hide()
-            self.hud_back2_btn.hide()
-            self.hud_fwd2_btn.hide()
+                if prev_status_text:
+                    self.hud_status_label.setText("")
+                if prev_status_vis:
+                    self.hud_status_label.hide()
+            if not self.hud_back2_btn.isHidden():
+                self.hud_back2_btn.hide()
+            if not self.hud_fwd2_btn.isHidden():
+                self.hud_fwd2_btn.hide()
 
-        self.live_focus_box.setVisible(bool(active_en))
+        want_focus_vis = bool(active_en)
+        if prev_focus_vis != want_focus_vis:
+            self.live_focus_box.setVisible(want_focus_vis)
 
         # 刷新当前焦点句（HUD 使用紧凑实时子句并消除闲置/等待译文闪烁，Console 保留完整上下文）
-        want_idle_pal = not bool(active_en)
+        want_idle_pal = not want_focus_vis
         if want_idle_pal != getattr(self, "_hud_idle_palette", False):
             self._hud_idle_palette = want_idle_pal
             self._sync_hud_text_palette()
@@ -4930,23 +5044,48 @@ class BilingualSubtitleWindow(QWidget):
         self.hud_en_widget.set_text(hud_display_en)
         self.con_active_en.set_text(con_display_en)
 
+        cn_changed = (active_cn != prev_cn_text)
         if active_cn:
-            self.hud_cn_label.setText(active_cn)
-            self.con_active_cn.setText(active_cn)
-            self.con_active_cn.setStyleSheet(
-                f"color: {LEXICON_THEME['text_muted']}; font-size: 12.5px; background: transparent; border: none;"
-            )
-            self.con_active_cn.show()
+            if cn_changed:
+                self.hud_cn_label.setText(active_cn)
+            if self.con_active_cn.text() != active_cn:
+                self.con_active_cn.setText(active_cn)
+            if self.con_active_cn.isHidden():
+                self.con_active_cn.show()
         else:
-            self.hud_cn_label.setText("")
-            self.con_active_cn.setText("")
-            self.con_active_cn.hide()
+            if prev_cn_text:
+                self.hud_cn_label.setText("")
+            if self.con_active_cn.text():
+                self.con_active_cn.setText("")
+            if not self.con_active_cn.isHidden():
+                self.con_active_cn.hide()
         self._refresh_hud_text_visibility()
-        self.hud_en_widget._relayout(max(120, self.width() - 60))
-        self._hud_vbox.invalidate()
-        self._hud_vbox.activate()
-        self._root_layout.invalidate()
-        self._root_layout.activate()
+
+        en_avail_w = max(120, self.width() - 60)
+        cur_en_text = self.hud_en_widget._text
+        cur_cn_text = self.hud_cn_label.text()
+        cur_status_text = self.hud_status_label.text()
+        cur_status_vis = not self.hud_status_label.isHidden()
+        cur_back_vis = not self.hud_back2_btn.isHidden()
+        cur_en_vis = not self.hud_en_widget.isHidden()
+        cur_cn_vis = not self.hud_cn_label.isHidden()
+        cur_focus_vis = not self.live_focus_box.isHidden()
+        hud_layout_dirty = (
+            cur_en_text != prev_en_text
+            or cur_cn_text != prev_cn_text
+            or cur_en_vis != prev_en_vis
+            or cur_cn_vis != prev_cn_vis
+            or en_avail_w != self.hud_en_widget._cached_width
+            or (top_vis and (cur_status_text != prev_status_text or cur_status_vis != prev_status_vis or cur_back_vis != prev_back_vis))
+        )
+        con_layout_dirty = (
+            self._view_mode == MODE_CONSOLE_DRAWER
+            and (
+                self.con_active_en._text != prev_con_en_text
+                or cn_changed
+                or cur_focus_vis != prev_focus_vis
+            )
+        )
 
         # 增量同步历史流条目（HUD 模式下延迟至切入字幕台时同步，避免后台同步构建数千控件）
         if self._view_mode == MODE_CONSOLE_DRAWER:
@@ -4955,19 +5094,49 @@ class BilingualSubtitleWindow(QWidget):
         else:
             self._pending_history_sync = (history, mode, transcript_index)
 
+        # 缓存最新合法位置框供一键归位按钮即时恢复（外挂字幕模式下优先锁定播放器底部，不被瞬态 OCR 框拉飞）
+        valid_native = tuple(native_box) if (native_box and isinstance(native_box, (tuple, list)) and len(native_box) == 4) else None
+        valid_player = tuple(player_box) if (player_box and isinstance(player_box, (tuple, list)) and len(player_box) == 4 and self._is_sane_player_box(tuple(player_box))) else None
+        if valid_native is not None:
+            self._latest_native_box = valid_native
+        if valid_player is not None:
+            self._latest_player_box = valid_player
+
+        will_follow = self._auto_follow and (
+            (mode != "transcript" and valid_native is not None)
+            or (valid_player is not None)
+            or (valid_native is not None)
+        )
+        will_sync_hover_geo = (not will_follow) and self._view_mode == MODE_INPLACE_HUD and not self._dragging and not self._resizing
+        if (hud_layout_dirty and not will_sync_hover_geo) or con_layout_dirty:
+            if hud_layout_dirty:
+                self.hud_en_widget._relayout(en_avail_w)
+                self._hud_vbox.invalidate()
+                self._hud_vbox.activate()
+            self._root_layout.invalidate()
+            self._root_layout.activate()
+
         # 原位随动：开启跟随且有原生字幕/播放器框时自动对齐；固定位置模式下也同步调整字幕框高度防止多行重叠
-        if self._auto_follow and native_box and isinstance(native_box, (tuple, list)) and len(native_box) == 4:
-            self._follow_native_box(tuple(native_box))
-        elif self._auto_follow and player_box and isinstance(player_box, (tuple, list)) and len(player_box) == 4:
-            self._follow_player_box(tuple(player_box))
-        elif self._view_mode == MODE_INPLACE_HUD and not self._dragging and not self._resizing:
-            self._sync_hud_hover_geometry()
+        if self._auto_follow and mode != "transcript" and valid_native is not None:
+            self._follow_native_box(valid_native)
+        elif self._auto_follow and valid_player is not None:
+            self._follow_player_box(valid_player)
+        elif self._auto_follow and valid_native is not None:
+            self._follow_native_box(valid_native)
+        elif will_sync_hover_geo:
+            if hud_layout_dirty:
+                self._sync_hud_hover_geometry()
+            else:
+                need_h = self._measure_hud_height_for_width(self.width())
+                base_h = self._hud_base_height()
+                if need_h > base_h or abs(base_h - need_h) >= 4:
+                    self._sync_hud_hover_geometry()
 
         top_vis_after = self.hud_top_widget.isVisible()
         cur_hud_snap = (
-            getattr(self.hud_en_widget, "_text", ""),
-            self.hud_cn_label.text(),
-            self.hud_status_label.text() if top_vis_after else "",
+            cur_en_text,
+            cur_cn_text,
+            cur_status_text if top_vis_after else "",
             self._active_en,
             self._active_cn,
             len(self._row_widgets),

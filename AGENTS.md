@@ -436,5 +436,19 @@
 4. **UIA 兜底倍速防吞非标倍速**：
    - 当 SMTC 不可用回退 `_sync_clock_from_uia` 时，`1.0x` 吸附容差不得超过 `0.05`（防止把 `1.1x` 等非标倍速强行吸附回 `1.0x`），并需结合连续 2 步一致快变切换与暂停/单次卡顿重置保护；当 `uia_sec is None` 且 `uia_paused=True` 时也必须立即停表。
 
+---
+
+## 31. 🧭 自动切集播放器框校验、一键归位语义与热路径缓存/64 位卫生规约
+
+1. **禁止接受 SPA 过渡期塌缩或顶部离屏 `player_rect`**：
+   - YouTube 播完自动跳转下一集时，`Find-BrowserNodes` 的父容器兜底高度不得低于 `180px`，且 `_apply_uia_player_rect` / `_is_sane_player_box` 必须拦截宽高低于窗口 `25%/22%` 或底边落在顶部 `28%` / 顶边落在底部 `15%` 的畸形框；`$RE_PLAY_BTN` 必须覆盖 `Replay|重播`。
+   - `_start_load_video_vid` 切换新视频时必须立即冻结旧时钟、清空残留 `native_box`、加载期隐藏旧句，并对临时失败设置 `5s` 重试冷却。
+2. **「归位」按钮语义与 `transcript` 框优先级**：
+   - `hud_pin_btn` 必须绑定 `_realign_hud_position(emit_engine=True)`（无论 `auto_follow` 当前为 `True` 还是 `False`，点击均须解除锁定、立即归位至合法视频底部或屏幕底部居中并触发 `force_realign_position()` 重扫 UIA），严禁在 `auto_follow=True` 跑偏时反向关闭跟随将其锁死在错误位置；
+   - `mode == "transcript"` 下必须优先锁定合法 `player_box`，严禁被瞬态 `native_box` 拉飞。
+3. **热路径纯缓存与全库零裸 `ctypes.windll`**：
+   - `InteractiveSubtitleText.measure_height_for_width` 缓存必须保持只读无副作用，且在 `set_font_size` / `set_font_weight` / `set_text` 全部变更入口复位 `_cached_width = -1`；`_apply_smooth_step` 需兼容 `<= 4px` `_dwm_pad_h` 步进避免动画振荡；
+   - 全仓库 `desktop/*.py` 严禁裸用 `ctypes.windll.*`，统一使用显式 `argtypes` / `restype` 的模块级 `WinDLL(..., use_last_error=True)`；`win_ocr.py` 在线手写路径必须显式导入 `urllib.error` 并走 `ProxyHandler({})` 直连 opener。
+
 
 

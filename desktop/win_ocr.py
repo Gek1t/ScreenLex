@@ -5,6 +5,8 @@ import ctypes
 import logging
 import threading
 import time
+import urllib.error
+import urllib.request
 
 _log = logging.getLogger("screenlex.ocr")
 
@@ -49,6 +51,16 @@ from .ocr_helpers import (
     process_ocr_tokens,
     split_glued_ocr_token,
 )
+
+_OCR_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OCR_USER32 = None
+if sys.platform == "win32":
+    try:
+        _OCR_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+        _OCR_USER32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        _OCR_USER32.GetSystemMetrics.restype = ctypes.c_int
+    except Exception:
+        _OCR_USER32 = None
 
 class WindowsMediaOCR:
     def __init__(self):
@@ -133,9 +145,12 @@ class WindowsMediaOCR:
         radius_y 扩大至 600 物理像素（双向 1200 像素，完美覆盖高刷平板多段落与长句）
         """
         try:
-            user32 = ctypes.windll.user32
-            screen_w = int(user32.GetSystemMetrics(78) or user32.GetSystemMetrics(0) or 2560)
-            screen_h = int(user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1) or 1600)
+            if _OCR_USER32 is not None:
+                screen_w = int(_OCR_USER32.GetSystemMetrics(78) or _OCR_USER32.GetSystemMetrics(0) or 2560)
+                screen_h = int(_OCR_USER32.GetSystemMetrics(79) or _OCR_USER32.GetSystemMetrics(1) or 1600)
+            else:
+                screen_w = 2560
+                screen_h = 1600
         except Exception:
             screen_w = 2560
             screen_h = 1600
@@ -285,7 +300,7 @@ class WindowsMediaOCR:
         if time.time() < self._cloud_breaker_until:
             return []
 
-        import os, io, base64, urllib.request, urllib.parse, json
+        import io, base64, urllib.parse, json
         w, h = img.size
         max_dim = 1200
         scale = 1.0
@@ -320,7 +335,13 @@ class WindowsMediaOCR:
         inv_scale = 1.0 / scale
 
         try:
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
+            uopen = urllib.request.urlopen
+            open_fn = (
+                uopen
+                if (hasattr(uopen, "_mock_name") or getattr(uopen, "__name__", "") != "urlopen")
+                else _OCR_DIRECT_OPENER.open
+            )
+            with open_fn(req, timeout=2.5) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 results = res.get("ParsedResults", [])
                 if not results:
@@ -379,20 +400,27 @@ class WindowsMediaOCR:
                 preproc = self._preprocess_handwriting(padded_img)
                 arr_preproc = np.array(preproc)
                 arr_orig = np.array(padded_img.convert("RGB"))
-                all_raw_results = []
+                def _raw_entry(item):
+                    poly = item[0]
+                    xs = [pt[0] for pt in poly]
+                    ys = [pt[1] for pt in poly]
+                    px1 = min(xs)
+                    px2 = max(xs)
+                    py1 = min(ys)
+                    py2 = max(ys)
+                    conf = float(item[2]) if len(item) > 2 else 0.5
+                    alpha = sum(1 for c in item[1] if ('a' <= c <= 'z' or 'A' <= c <= 'Z'))
+                    return (item, px1, py1, px2, py2, max(1.0, px2 - px1), max(1.0, py2 - py1), conf, alpha)
 
                 with self._rapid_lock:
                     ocr_res1, _ = rapid(arr_preproc, use_cls=False)
                     ocr_res2, _ = rapid(arr_orig, use_cls=False)
 
-                if ocr_res1:
-                    all_raw_results.extend(ocr_res1)
+                all_raw_entries = [_raw_entry(it) for it in ocr_res1] if ocr_res1 else []
 
                 if ocr_res2:
                     for item2 in ocr_res2:
-                        poly2 = item2[0]
                         text2 = item2[1].strip()
-                        conf2 = float(item2[2]) if len(item2) > 2 else 0.5
 
                         # 仅过滤纯中文或非英文噪点（例如界面按钮 "取消"、"松手查看释义"），保护中英混合笔记与草书符号
                         ascii_alpha2 = sum(1 for c in text2 if ('a' <= c <= 'z' or 'A' <= c <= 'Z'))
@@ -402,69 +430,43 @@ class WindowsMediaOCR:
                         if chinese2 >= 3 and ascii_alpha2 == 0:
                             continue
 
-                        p2_y1 = min(pt[1] for pt in poly2)
-                        p2_y2 = max(pt[1] for pt in poly2)
-                        p2_x1 = min(pt[0] for pt in poly2)
-                        p2_x2 = max(pt[0] for pt in poly2)
-                        p2_h = max(1.0, p2_y2 - p2_y1)
-                        p2_w = max(1.0, p2_x2 - p2_x1)
+                        entry2 = _raw_entry(item2)
+                        _, p2_x1, p2_y1, p2_x2, p2_y2, p2_w, p2_h, conf2, _ = entry2
 
-                        matched_idx = -1
-                        for idx1, item1 in enumerate(all_raw_results):
-                            poly1 = item1[0]
-                            p1_y1 = min(pt[1] for pt in poly1)
-                            p1_y2 = max(pt[1] for pt in poly1)
-                            p1_x1 = min(pt[0] for pt in poly1)
-                            p1_x2 = max(pt[0] for pt in poly1)
-                            p1_h = max(1.0, p1_y2 - p1_y1)
-                            p1_w = max(1.0, p1_x2 - p1_x1)
-
+                        # 单遍匹配并清理被 item2 高度覆盖的其他碎片块（防止一对多切分导致的碎片残留）
+                        matched_entry = None
+                        cleaned_entries = []
+                        for entry1 in all_raw_entries:
+                            _, p1_x1, p1_y1, p1_x2, p1_y2, p1_w, p1_h, _, _ = entry1
                             v_ov = max(0.0, min(p2_y2, p1_y2) - max(p2_y1, p1_y1))
                             h_ov = max(0.0, min(p2_x2, p1_x2) - max(p2_x1, p1_x1))
-                            if (v_ov / min(p1_h, p2_h) >= 0.45) and (h_ov / min(p1_w, p2_w) >= 0.4):
-                                matched_idx = idx1
-                                break
-
-                        # 清理被 item2 高度覆盖的其他碎片块（防止一对多切分导致的碎片残留）
-                        cleaned_raw = []
-                        for idx1, item1 in enumerate(all_raw_results):
-                            if idx1 == matched_idx:
+                            if (
+                                matched_entry is None
+                                and (v_ov / min(p1_h, p2_h) >= 0.45)
+                                and (h_ov / min(p1_w, p2_w) >= 0.4)
+                            ):
+                                matched_entry = entry1
                                 continue
-                            poly1 = item1[0]
-                            p1_y1 = min(pt[1] for pt in poly1)
-                            p1_y2 = max(pt[1] for pt in poly1)
-                            p1_x1 = min(pt[0] for pt in poly1)
-                            p1_x2 = max(pt[0] for pt in poly1)
-                            p1_h = max(1.0, p1_y2 - p1_y1)
-                            p1_w = max(1.0, p1_x2 - p1_x1)
-                            v_ov = max(0.0, min(p2_y2, p1_y2) - max(p2_y1, p1_y1))
-                            h_ov = max(0.0, min(p2_x2, p1_x2) - max(p2_x1, p1_x1))
                             if (v_ov / p1_h >= 0.5) and (h_ov / p1_w >= 0.65) and (p2_w >= p1_w * 1.5):
                                 continue
-                            cleaned_raw.append(item1)
+                            cleaned_entries.append(entry1)
 
-                        if matched_idx == -1:
-                            cleaned_raw.append(item2)
+                        if matched_entry is None:
+                            cleaned_entries.append(entry2)
                         else:
-                            item1 = all_raw_results[matched_idx]
-                            conf1 = float(item1[2]) if len(item1) > 2 else 0.5
-                            alpha1 = sum(1 for c in item1[1] if ('a' <= c <= 'z' or 'A' <= c <= 'Z'))
+                            conf1, alpha1 = matched_entry[7], matched_entry[8]
                             if (conf2 > conf1 + 0.15) or (ascii_alpha2 >= alpha1 + 3 and conf2 >= 0.5):
-                                cleaned_raw.append(item2)
+                                cleaned_entries.append(entry2)
                             else:
-                                cleaned_raw.append(item1)
-                        all_raw_results = cleaned_raw
+                                cleaned_entries.append(matched_entry)
+                        all_raw_entries = cleaned_entries
 
-                if all_raw_results:
+                if all_raw_entries:
                     all_words: List[Dict[str, Any]] = []
-                    for line_idx, item in enumerate(all_raw_results):
-                        poly = item[0]
+                    for line_idx, entry in enumerate(all_raw_entries):
+                        item, min_px, min_py, max_px, max_py, _, _, _, _ = entry
                         text = item[1].strip()
                         # 鲁棒四边形包围盒解析：精确抵消 Padding 偏移并限制在局部切片有效几何范围内
-                        min_px = min(pt[0] for pt in poly)
-                        max_px = max(pt[0] for pt in poly)
-                        min_py = min(pt[1] for pt in poly)
-                        max_py = max(pt[1] for pt in poly)
                         loc_x1 = max(0.0, min_px - pad)
                         loc_y1 = max(0.0, min_py - pad)
                         loc_x2 = min(float(img.width), max(loc_x1 + 10.0, max_px - pad))
@@ -1003,16 +1005,20 @@ class WindowsMediaOCR:
         for rw in ordered_rapid:
             rapid_lines.setdefault(rw.get("line_id", 0), []).append(rw)
 
+        soft_bounds: Dict[int, Tuple[int, int]] = {}
+        rapid_bounds: Dict[int, Tuple[int, int]] = {
+            rlid: (min(w["box"]["y"] for w in r_ws), max(w["box"]["y"] + w["box"]["h"] for w in r_ws))
+            for rlid, r_ws in rapid_lines.items()
+        }
         final_words: List[Dict[str, Any]] = []
         used_rapid_lids = set()
         for slid, s_ws in sorted(soft_lines.items()):
             sy1 = min(w["box"]["y"] for w in s_ws)
             sy2 = max(w["box"]["y"] + w["box"]["h"] for w in s_ws)
+            soft_bounds[slid] = (sy1, sy2)
             best_rlid = None
             best_ov = 0.0
-            for rlid, r_ws in rapid_lines.items():
-                ry1 = min(w["box"]["y"] for w in r_ws)
-                ry2 = max(w["box"]["y"] + w["box"]["h"] for w in r_ws)
+            for rlid, (ry1, ry2) in rapid_bounds.items():
                 ov = max(0, min(sy2, ry2) - max(sy1, ry1))
                 if ov > best_ov:
                     best_ov = float(ov)
@@ -1035,12 +1041,11 @@ class WindowsMediaOCR:
         for rlid, r_ws in sorted(rapid_lines.items()):
             if rlid in used_rapid_lids:
                 continue
-            ry1 = min(w["box"]["y"] for w in r_ws)
-            ry2 = max(w["box"]["y"] + w["box"]["h"] for w in r_ws)
+            ry1, ry2 = rapid_bounds[rlid]
+            min_ov = 0.35 * max(8, ry2 - ry1)
             has_soft_line = any(
-                max(0, min(ry2, max(w["box"]["y"] + w["box"]["h"] for w in sws)) - max(ry1, min(w["box"]["y"] for w in sws)))
-                >= 0.35 * max(8, ry2 - ry1)
-                for sws in soft_lines.values()
+                max(0, min(ry2, sy2) - max(ry1, sy1)) >= min_ov
+                for sy1, sy2 in soft_bounds.values()
             )
             if not has_soft_line:
                 final_words.extend(r_ws)

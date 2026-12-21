@@ -1,6 +1,7 @@
 import sys
 import os
 import ctypes
+from ctypes import wintypes
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if project_root not in sys.path:
@@ -32,9 +33,21 @@ except Exception:
     pass
 
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    _shcore = ctypes.WinDLL("shcore", use_last_error=True)
+    _shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+    _shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+    _shcore.SetProcessDpiAwareness(2)
 except Exception:
     pass
+
+_APP_USER32 = None
+if sys.platform == "win32":
+    try:
+        _APP_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+        _APP_USER32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        _APP_USER32.GetCursorPos.restype = wintypes.BOOL
+    except Exception:
+        _APP_USER32 = None
 
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont
@@ -209,6 +222,7 @@ class ScreenLexApplication:
         self.subtitle_window.custom_region_selected.connect(self._on_custom_subtitle_region_selected)
         self.subtitle_window.custom_region_cleared.connect(self.subtitle_engine.clear_custom_region)
         self.subtitle_window.clear_requested.connect(self.subtitle_engine.clear_history)
+        self.subtitle_window.realign_requested.connect(self.subtitle_engine.force_realign_position)
         self.subtitle_window.transcript_item_activated.connect(self.subtitle_engine.set_transcript_index)
         self.subtitle_window.seek_relative_requested.connect(self.subtitle_engine.seek_relative)
         self.subtitle_window.word_clicked.connect(self._on_subtitle_word_clicked)
@@ -440,9 +454,11 @@ class ScreenLexApplication:
 
     def _trigger_current_pos_lookup(self):
         """对当前鼠标光标所在单词执行快速查词"""
-        point = ctypes.wintypes.POINT()
-        ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
-        self._on_engine_hotkey_triggered(point.x, point.y)
+        if _APP_USER32 is None:
+            return
+        point = wintypes.POINT()
+        if _APP_USER32.GetCursorPos(ctypes.byref(point)):
+            self._on_engine_hotkey_triggered(point.x, point.y)
 
     def _dispatch_async_point_ocr(self, phys_x: int, phys_y: int, is_dwell: bool):
         self._point_lookup_seq += 1

@@ -4,7 +4,7 @@ import time
 from ctypes import wintypes
 from PySide6.QtWidgets import QWidget, QApplication
 from PySide6.QtCore import Qt, QPoint, QRect, QTimer, Signal, QEvent
-from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QPixmap, QImage, QMouseEvent, QTouchEvent
+from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QPixmap, QImage, QMouseEvent, QTouchEvent, QPolygon
 from PIL import ImageGrab
 from .win_ocr import win_ocr_engine
 from .ocr_helpers import extract_sentence_from_words
@@ -94,6 +94,7 @@ def select_word_indices_by_gesture(
     lasso_close_px: float = 120.0,
     lasso_head_px: float = 100.0,
     allow_vertical_bracket: bool = True,
+    loop_metrics: Optional[Tuple[float, float, float, int]] = None,
 ) -> List[int]:
     """通用几何手势选词核（圈选 Lasso / 横向划词 / 纵向大括号 / 矩形拉框），供定格层与卡片原文区共同复用。"""
     if not all_words:
@@ -107,10 +108,8 @@ def select_word_indices_by_gesture(
     if stroke_points and len(stroke_points) >= 4:
         start_pt = stroke_points[0]
         end_pt = stroke_points[-1]
-        closing_dist = ((end_pt.x() - start_pt.x()) ** 2 + (end_pt.y() - start_pt.y()) ** 2) ** 0.5
         sw = max_sx - min_sx
         sh = max_sy - min_sy
-        diag = (sw * sw + sh * sh) ** 0.5
         if path_len is None or path_len <= 0:
             calc_path_len = sum(
                 ((stroke_points[j + 1].x() - stroke_points[j].x()) ** 2 + (stroke_points[j + 1].y() - stroke_points[j].y()) ** 2) ** 0.5
@@ -120,11 +119,15 @@ def select_word_indices_by_gesture(
             calc_path_len = path_len
 
         half_len = max(3, len(stroke_points) // 2)
-        dists_to_head = [
-            ((end_pt.x() - p.x()) ** 2 + (end_pt.y() - p.y()) ** 2) ** 0.5
-            for p in stroke_points[:half_len]
-        ]
-        min_dist_to_head = min(dists_to_head)
+        if loop_metrics is not None and loop_metrics[3] == half_len:
+            closing_dist, diag, min_dist_to_head, _ = loop_metrics
+        else:
+            closing_dist = ((end_pt.x() - start_pt.x()) ** 2 + (end_pt.y() - start_pt.y()) ** 2) ** 0.5
+            diag = (sw * sw + sh * sh) ** 0.5
+            min_dist_to_head = min(
+                ((end_pt.x() - p.x()) ** 2 + (end_pt.y() - p.y()) ** 2) ** 0.5
+                for p in stroke_points[:half_len]
+            )
 
         is_closed = (
             calc_path_len >= 1.2 * diag and (
@@ -481,17 +484,15 @@ class FreezeSelectOverlay(QWidget):
             return
 
         # 智能去重与手写优先：若新词与已有词在物理空间有实质重叠（IoU 或距离过近），用高置信度新词替换
-        def boxes_overlap(b1, b2) -> bool:
-            x_left = max(b1["x"], b2["x"])
-            y_top = max(b1["y"], b2["y"])
-            x_right = min(b1["x"] + b1["w"], b2["x"] + b2["w"])
-            y_bottom = min(b1["y"] + b1["h"], b2["y"] + b2["h"])
+        def boxes_overlap(t1, t2) -> bool:
+            x_left = max(t1[2], t2[2])
+            y_top = max(t1[3], t2[3])
+            x_right = min(t1[4], t2[4])
+            y_bottom = min(t1[5], t2[5])
             if x_right <= x_left or y_bottom <= y_top:
                 return False
             inter_area = (x_right - x_left) * (y_bottom - y_top)
-            area1 = b1["w"] * b1["h"]
-            area2 = b2["w"] * b2["h"]
-            min_area = max(1.0, min(area1, area2))
+            min_area = max(1.0, min(t1[6], t2[6]))
             return (inter_area / min_area) >= 0.35
 
         def is_valid_standard_word(w_item) -> bool:
@@ -501,51 +502,70 @@ class FreezeSelectOverlay(QWidget):
             alpha_cnt = sum(1 for c in t if c.isascii() and c.isalpha())
             return alpha_cnt >= 2 and (alpha_cnt / max(1, len(t))) >= 0.75
 
+        sub_core_w = sub_long_w = None
+        if any(nw.get("ocr_source") == "outlined_sub" for nw in new_words):
+            try:
+                from .ocr_helpers import _ensure_glued_lexicon
+                sub_core_w, sub_long_w = _ensure_glued_lexicon()
+            except Exception:
+                sub_core_w = sub_long_w = None
+
+        old_entries = []
+        for ow in self.all_words:
+            b = ow["box"]
+            bx1, by1, bw, bh = b["x"], b["y"], b["w"], b["h"]
+            old_entries.append((ow, is_valid_standard_word(ow), bx1, by1, bx1 + bw, by1 + bh, bw * bh))
+
+        new_entries = []
+        for nw in new_words:
+            b = nw["box"]
+            bx1, by1, bw, bh = b["x"], b["y"], b["w"], b["h"]
+            is_sub = nw.get("ocr_source") == "outlined_sub"
+            if sub_core_w is not None:
+                n_low = (nw.get("clean") or "").lower()
+                in_lex = (n_low in sub_core_w) or (n_low in sub_long_w)
+            else:
+                in_lex = False
+            new_entries.append((nw, is_sub, bx1, by1, bx1 + bw, by1 + bh, bw * bh, in_lex))
+
         def is_broken_sub_fragment(old_w, overlapping_nws) -> bool:
             if not overlapping_nws:
                 return False
-            if any(nw.get("ocr_source") == "outlined_sub" for nw in overlapping_nws):
+            if any(nt[1] for nt in overlapping_nws):
                 raw_t = (old_w.get("text") or "").strip()
-                clean_low = (old_w.get("clean") or "").strip().lower()
                 if "•" in raw_t:
                     return True
-                try:
-                    from .ocr_helpers import _ensure_glued_lexicon
-                    core_w, long_w = _ensure_glued_lexicon()
-                    old_known = (clean_low in core_w) or (clean_low in long_w)
-                    new_known = any(
-                        ((nw.get("clean") or "").lower() in core_w or (nw.get("clean") or "").lower() in long_w)
-                        for nw in overlapping_nws
-                    )
-                    if (not old_known) and new_known:
+                if sub_core_w is not None:
+                    clean_low = (old_w.get("clean") or "").strip().lower()
+                    old_known = (clean_low in sub_core_w) or (clean_low in sub_long_w)
+                    if (not old_known) and any(nt[7] for nt in overlapping_nws):
                         return True
-                except Exception:
-                    pass
             return False
 
         # 过滤掉与新词高度重叠的原有残渣/碎片词（保护完整标准英文词汇，不让火星文反向清洗正规词）
         filtered_old = []
+        valid_filtered_old = []
         clean_new_words = []
-        for old_w in self.all_words:
+        for old_t in old_entries:
+            old_w, old_valid = old_t[0], old_t[1]
             # 找到与之重叠的新词
-            overlapped_nws = [nw for nw in new_words if boxes_overlap(old_w["box"], nw["box"])]
+            overlapped_nws = [nt for nt in new_entries if boxes_overlap(old_t, nt)]
             if not overlapped_nws:
                 filtered_old.append(old_w)
+                if old_valid:
+                    valid_filtered_old.append(old_t)
             else:
-                if is_valid_standard_word(old_w) and not is_broken_sub_fragment(old_w, overlapped_nws):
+                if old_valid and not is_broken_sub_fragment(old_w, overlapped_nws):
                     filtered_old.append(old_w)
+                    valid_filtered_old.append(old_t)
                 else:
                     # 原有词为 WinRT 残渣碎片或描边碎裂片，同意被高召回新词替换
                     pass
 
         # 同样过滤掉与高质量保留旧词重叠的新碎片
-        for nw in new_words:
-            overlapped_with_valid_old = any(
-                boxes_overlap(nw["box"], ow["box"]) and is_valid_standard_word(ow)
-                for ow in filtered_old
-            )
-            if not overlapped_with_valid_old:
-                clean_new_words.append(nw)
+        for nt in new_entries:
+            if not any(boxes_overlap(nt, ot) for ot in valid_filtered_old):
+                clean_new_words.append(nt[0])
 
         self.all_words = filtered_old + clean_new_words
 
@@ -1042,7 +1062,16 @@ class FreezeSelectOverlay(QWidget):
         crop_img = pimg.crop((x1, y1, x2, y2))
         return win_ocr_engine.recognize_image(crop_img, x1, y1, phys_x, phys_y)
 
-    def _select_words_in_range(self, min_sx: int, min_sy: int, max_sx: int, max_sy: int, stroke_points: Optional[List[QPoint]] = None, force_crop_ocr: bool = False) -> bool:
+    def _select_words_in_range(
+        self,
+        min_sx: int,
+        min_sy: int,
+        max_sx: int,
+        max_sy: int,
+        stroke_points: Optional[List[QPoint]] = None,
+        force_crop_ocr: bool = False,
+        loop_metrics: Optional[Tuple[float, float, float, int]] = None,
+    ) -> bool:
         """识别并提取落在屏幕几何选区 [min_sx, min_sy, max_sx, max_sy] 内的所有单词"""
         screen = QApplication.primaryScreen()
         dpr = screen.devicePixelRatio() if screen else 1.0
@@ -1088,6 +1117,7 @@ class FreezeSelectOverlay(QWidget):
             stroke_points=stroke_points,
             path_len=self.path_len if stroke_points is self.stroke_points else None,
             dpr=dpr,
+            loop_metrics=loop_metrics,
         )
         if inside_indices:
             self._recalculate_multiline_selection(inside_indices)
@@ -1276,6 +1306,7 @@ class FreezeSelectOverlay(QWidget):
                     max_sx,
                     max_sy,
                     stroke_points=self.stroke_points,
+                    loop_metrics=(closing_dist, diag, min_dist_to_head, half_len),
                 )
 
         if not lasso_selected and self.initial_idx != -1 and self.all_words:
@@ -1674,7 +1705,6 @@ class FreezeSelectOverlay(QWidget):
             stroke_pen = QPen(stroke_color, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             painter.setPen(stroke_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            from PySide6.QtGui import QPolygon
             painter.drawPolyline(QPolygon(self.stroke_points))
 
             min_sx = self.min_sx if self.min_sx is not None else min(p.x() for p in self.stroke_points)

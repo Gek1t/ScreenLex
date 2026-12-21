@@ -13,6 +13,127 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _lt_breaker_until: float = 0.0
 _ALPHABET = "abcdefghijklmnopqrstuvwxyz"
 
+_NON_ALNUM_UNDER_RE = re.compile(r'[^a-zA-Z0-9_]')
+_CONTRACTION_SPACE_RE = re.compile(r"\b([a-zA-Z]+)\s+n['’]t\b", flags=re.IGNORECASE)
+_SPACE_BEFORE_PUNCT_RE = re.compile(r'\s+([,.\?!:;%])')
+_SPACE_AFTER_OPEN_PAREN_RE = re.compile(r'([\(\[\{])\s+')
+_SPACE_BEFORE_CLOSE_PAREN_RE = re.compile(r'\s+([\)\]\}])')
+_MULTI_SPACE_RE = re.compile(r' {2,}')
+_LAST_WORD_RE = re.compile(r"([A-Za-z']+)[^A-Za-z']*\Z")
+_HAD_SOME_RE = re.compile(r'\b(had(?:Come|come|cowe|Gome))\b', flags=re.IGNORECASE)
+
+_VERB_S_MAP = {
+    'like': 'likes', 'want': 'wants', 'need': 'needs', 'have': 'has', 'do': 'does',
+    'go': 'goes', 'see': 'sees', 'know': 'knows', 'think': 'thinks', 'take': 'takes',
+    'come': 'comes', 'give': 'gives', 'look': 'looks', 'use': 'uses', 'find': 'finds',
+    'tell': 'tells', 'ask': 'asks', 'work': 'works', 'seem': 'seems', 'feel': 'feels',
+    'try': 'tries', 'leave': 'leaves', 'call': 'calls', 'play': 'plays', 'help': 'helps',
+    'talk': 'talks', 'start': 'starts', 'show': 'shows', 'hear': 'hears', 'run': 'runs',
+    'live': 'lives', 'believe': 'believes', 'bring': 'brings', 'happen': 'happens',
+    'write': 'writes', 'provide': 'provides', 'sit': 'sits', 'stand': 'stands',
+    'study': 'studies', 'watch': 'watches', 'teach': 'teaches', 'carry': 'carries',
+    'understand': 'understands', 'calculate': 'calculates', 'represent': 'represents',
+    'perform': 'performs', 'execute': 'executes', 'operate': 'operates', 'require': 'requires',
+    'prove': 'proves', 'imply': 'implies', 'indicate': 'indicates'
+}
+_SING_SUBJS_PAT = r'(?:[Hh]e|[Ss]he|[Ii]t|[Ee]veryone|[Ee]verybody|[Ss]omeone|[Ss]omebody|[Nn]o\s+one|[Nn]obody|[Tt]he\s+(?:function|algorithm|method|model|system|program|teacher|student|boy|girl|man|woman|child)|O\([a-zA-Z0-9]+\))'
+_VERBS_S_PAT = '|'.join(_VERB_S_MAP.keys())
+_AUX_BEFORE_SUBJ = frozenset({
+    "does", "do", "did", "can", "could", "will", "would", "should", "must", "may", "might",
+    "doesn't", "don't", "didn't", "let", "lets", "make", "makes", "made", "help", "helps", "helped",
+})
+_SVA_SING_RE = re.compile(rf'\b({_SING_SUBJS_PAT})\s+({_VERBS_S_PAT})\b')
+_COLLECTIVE_SVA_RE = re.compile(
+    r'\b(The\s+(?:list|group|number|set|collection|series|sequence|variety|array)\s+of\s+[a-zA-Z0-9_\s]+?)\s+(are|were)\b',
+    flags=re.IGNORECASE,
+)
+
+_PAST_VERBS = {
+    'go': 'went', 'see': 'saw', 'buy': 'bought', 'eat': 'ate', 'come': 'came',
+    'take': 'took', 'give': 'gave', 'make': 'made', 'get': 'got', 'have': 'had',
+    'do': 'did', 'say': 'said', 'find': 'found', 'tell': 'told', 'write': 'wrote',
+    'meet': 'met', 'leave': 'left', 'hear': 'heard', 'visit': 'visited', 'play': 'played',
+    'work': 'worked', 'call': 'called', 'ask': 'asked', 'watch': 'watched', 'finish': 'finished'
+}
+_PAST_MARKERS_RE = re.compile(
+    r'(?:yesterday|last\s+(?:night|week|month|year|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|\b\d+\s+(?:days?|weeks?|months?|years?)\s+ago)',
+    flags=re.IGNORECASE,
+)
+_PAST_SUBJ_VERB_RE = re.compile(
+    rf'\b(I|you|he|she|it|we|they|[Tt]he\s+[a-z]+)\s+({"|".join(_PAST_VERBS.keys())})\b'
+)
+_COND_WILL_RE = re.compile(
+    r'\b(when|if|as soon as|before|after|until)\s+([a-zA-Z]+)\s+(will)\s+([a-zA-Z]+)\b',
+    flags=re.IGNORECASE,
+)
+_WANT_INF_RE = re.compile(
+    r'\b(want|hope|decide|plan|agree|refuse|promise|learn|afford|choose|expect|need)\s+(go|do|see|buy|study|play|visit|work|come|help|find|tell|make|take|get)\b',
+    flags=re.IGNORECASE,
+)
+_MODAL_TO_RE = re.compile(
+    r'\b(can|could|will|would|must|should|may|might)\s+(to\s+)([a-zA-Z]+)\b',
+    flags=re.IGNORECASE,
+)
+_DOUBLE_PRED_RE = re.compile(r'\b(am|is|are)\s+(agree|want|need)\b', flags=re.IGNORECASE)
+
+_A_VOWEL_EXCEPTIONS = frozenset({
+    "one", "once", "user", "users", "usage", "useful", "useless", "use", "used",
+    "utility", "utilities", "utilize", "ubiquitous", "union", "unify", "unified",
+    "unicode", "uniform", "unit", "units", "unique", "university", "universities",
+    "universal", "unix", "url", "urls", "usb", "udp", "uuid", "uart", "ui", "ux",
+    "european", "euler", "euclid", "euclidean", "eulogy",
+})
+_A_VOWEL_RE = re.compile(r'\b([Aa])\s+([aeiouAEIOU][a-zA-Z]+)\b')
+_AN_CONSONANT_EXCEPTIONS = frozenset({
+    "hour", "hours", "hourly", "honest", "honestly", "honesty",
+    "honor", "honors", "honorable", "honour", "heir", "heirs", "herb", "herbs",
+})
+_VOWEL_SOUND_ACRONYM_INIT = frozenset("FHLMNRSX")
+_AN_CONSONANT_RE = re.compile(r'\b([Aa]n)\s+([bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ][a-zA-Z]+)\b')
+_GO_TO_A_PLACE_RE = re.compile(
+    r'\b(go\s+to\s+)(a\s+)(school|work|bed|hospital|college|university)\b',
+    flags=re.IGNORECASE,
+)
+
+_PRON_NOM_MAP = {"me": "I", "him": "he", "her": "she", "us": "we", "them": "they"}
+_PRON_SUBJ_RE = re.compile(
+    r'(?:^|[.!?]\s+)([Mm]e|[Hh]im|[Hh]er|[Uu]s|[Tt]hem)\s+and\s+((?:(?:my|your|his|her|their|our|the)\s+)?[a-zA-Z]+)\b'
+)
+_PRON_POSS_MAP = {
+    'they': 'their', 'he': 'his', 'she': 'her', 'it': 'its', 'you': 'your', 'we': 'our', 'i': 'my'
+}
+_PRE_POSS_TRIGGER_PAT = r'(?:do|did|does|doing|done|finish|finished|write|wrote|complete|completed|make|made|build|built|check|use|used|keep|solve|read|with|for|in|on|of|to|by|at)'
+_PRON_POSS_RE = re.compile(
+    rf'\b{_PRE_POSS_TRIGGER_PAT}\s+({"|".join(_PRON_POSS_MAP.keys())})\s+(own)\s+([a-zA-Z]+)\b',
+    flags=re.IGNORECASE,
+)
+
+_PLACE_HEADS_PAT = r'(?:the|a|an|my|our|his|her|their|your|this|that|china|beijing|shanghai|london|america|city|country|tokyo|school|airport|station|office|campus|class|room|hotel|hospital)\b'
+_ARRIVE_TO_RE = re.compile(
+    rf'\b(arrived?|arrives?)\s+(to)\s+({_PLACE_HEADS_PAT}[a-zA-Z\s]*)',
+    flags=re.IGNORECASE,
+)
+_IN_PLACE_KEYWORDS = ('china', 'beijing', 'shanghai', 'london', 'america', 'city', 'country', 'tokyo')
+_DIFF_WITH_RE = re.compile(r'\bdifferent\s+(with)\b', flags=re.IGNORECASE)
+_DEPEND_OF_RE = re.compile(r'\b(depends?|depended?)\s+(of)\b', flags=re.IGNORECASE)
+_DISCUSS_ABOUT_RE = re.compile(r'\b(discuss(?:es|ed|ing)?)\s+(about)\b', flags=re.IGNORECASE)
+_MARRY_WITH_RE = re.compile(r'\b(marry|married|marries)\s+(with)\b', flags=re.IGNORECASE)
+_ADV_GOOD_RE = re.compile(
+    r'\b(sings?|speaks?|plays?|dances?|cooks?|performs?|works?|runs?)\s+(good)\b',
+    flags=re.IGNORECASE,
+)
+_ALTHOUGH_BUT_RE = re.compile(r'\bAlthough\b[^.!?]+\b(but)\s+', flags=re.IGNORECASE)
+_GRAMMAR_TOKEN_RE = re.compile(r"\b[a-zA-Z0-9_]+(?:'[a-zA-Z]+)?\b")
+_WS_HYPHEN_RE = re.compile(r'[\s\-–—]+')
+_LT_SKIP_RULE_SUBSTRS = (
+    "WHITESPACE", "TYPOGRAPHY", "COMMA_PARENTHESIS_WHITESPACE",
+    "SPACE_BEFORE", "CONSECUTIVE_SPACES", "PUNCTUATION",
+)
+_AFTER_BUST_PREFIXES = (
+    "the one", "the other", "the first", "the second", "the below", "the above",
+    "it ", "this ", "that ", "does ", "do ", "did ",
+)
+
 
 def _open_url_direct(req: urllib.request.Request, timeout: float):
     """生产态强制旁路死代理直连；单测 patch('urllib.request.urlopen') 时自动服从 Mock 隔离。"""
@@ -165,7 +286,7 @@ def is_math_or_code_identifier(word: str) -> bool:
     识别数学变量、算法符号或代码标识符 (如 Nx, N1, kNN, O(N), x_1)，免疫拼写误纠偏。
     学术/CS场景下数学变量极其普遍，绝对禁止强行当成普通词汇猜词！
     """
-    clean_w = re.sub(r'[^a-zA-Z0-9_]', '', word)
+    clean_w = _NON_ALNUM_UNDER_RE.sub('', word)
     if not clean_w or len(clean_w) <= 2:
         return True
     # 含有数字或下划线
@@ -453,7 +574,7 @@ def check_spelling(word: str, allow_online: bool = False) -> Optional[str]:
     如果单词正确，返回 None；若存在拼写错误（如 complexty ➔ complexity），返回推荐纠正词。
     allow_online 默认为 False，确保在 UI 主线程 0ms 纯离线秒级返回，彻底杜绝主线程卡顿。
     """
-    clean = re.sub(r'[^a-zA-Z0-9_]', '', word).strip()
+    clean = _NON_ALNUM_UNDER_RE.sub('', word).strip()
     if not clean or len(clean) < 3:
         return None
 
@@ -525,15 +646,15 @@ def normalize_ocr_text(text: str) -> str:
     从源头杜绝弱智的空白符/标点格式纠错噪音。
     """
     # 0. 收拢 OCR 切分导致的简缩词内部空格（如 "does n't" -> "doesn't"）
-    text = re.sub(r"\b([a-zA-Z]+)\s+n['’]t\b", r"\1n't", text, flags=re.IGNORECASE)
+    text = _CONTRACTION_SPACE_RE.sub(r"\1n't", text)
     # 1. 收拢标点前的多余空格
-    text = re.sub(r'\s+([,.\?!:;%])', r'\1', text)
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r'\1', text)
     # 2. 收拢左括号/左方括号后的多余空格
-    text = re.sub(r'([\(\[\{])\s+', r'\1', text)
+    text = _SPACE_AFTER_OPEN_PAREN_RE.sub(r'\1', text)
     # 3. 收拢右括号/右方括号前的多余空格
-    text = re.sub(r'\s+([\)\]\}])', r'\1', text)
+    text = _SPACE_BEFORE_CLOSE_PAREN_RE.sub(r'\1', text)
     # 4. 合并多余连续空格
-    text = re.sub(r' {2,}', ' ', text)
+    text = _MULTI_SPACE_RE.sub(' ', text)
     return text.strip()
 
 def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str, Any]:
@@ -550,7 +671,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
     replacements: List[Tuple[int, int, str, Dict[str, Any]]] = []
 
     # 手写草书连笔粘合纠偏 (如 hadCome / hadcowe / hadGome 纠正为 had some / Had some)
-    for m in re.finditer(r'\b(had(?:Come|come|cowe|Gome))\b', clean_text, flags=re.IGNORECASE):
+    for m in _HAD_SOME_RE.finditer(clean_text):
         raw_match = m.group(1)
         sugg = "Had some" if raw_match[0].isupper() else "had some"
         replacements.append((
@@ -569,32 +690,12 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
 
     # 1. 动词主谓一致性规则 (Subject-Verb Agreement)
     # 1a. 第三人称单数主语 + 动词原形 (如 He like -> likes, She want -> wants, The algorithm calculate -> calculates)
-    VERB_S_MAP = {
-        'like': 'likes', 'want': 'wants', 'need': 'needs', 'have': 'has', 'do': 'does',
-        'go': 'goes', 'see': 'sees', 'know': 'knows', 'think': 'thinks', 'take': 'takes',
-        'come': 'comes', 'give': 'gives', 'look': 'looks', 'use': 'uses', 'find': 'finds',
-        'tell': 'tells', 'ask': 'asks', 'work': 'works', 'seem': 'seems', 'feel': 'feels',
-        'try': 'tries', 'leave': 'leaves', 'call': 'calls', 'play': 'plays', 'help': 'helps',
-        'talk': 'talks', 'start': 'starts', 'show': 'shows', 'hear': 'hears', 'run': 'runs',
-        'live': 'lives', 'believe': 'believes', 'bring': 'brings', 'happen': 'happens',
-        'write': 'writes', 'provide': 'provides', 'sit': 'sits', 'stand': 'stands',
-        'study': 'studies', 'watch': 'watches', 'teach': 'teaches', 'carry': 'carries',
-        'understand': 'understands', 'calculate': 'calculates', 'represent': 'represents',
-        'perform': 'performs', 'execute': 'executes', 'operate': 'operates', 'require': 'requires',
-        'prove': 'proves', 'imply': 'implies', 'indicate': 'indicates'
-    }
-    sing_subjs = r'(?:[Hh]e|[Ss]he|[Ii]t|[Ee]veryone|[Ee]verybody|[Ss]omeone|[Ss]omebody|[Nn]o\s+one|[Nn]obody|[Tt]he\s+(?:function|algorithm|method|model|system|program|teacher|student|boy|girl|man|woman|child)|O\([a-zA-Z0-9]+\))'
-    verbs_pat = '|'.join(VERB_S_MAP.keys())
-    _AUX_BEFORE_SUBJ = frozenset({
-        "does", "do", "did", "can", "could", "will", "would", "should", "must", "may", "might",
-        "doesn't", "don't", "didn't", "let", "lets", "make", "makes", "made", "help", "helps", "helped",
-    })
-    for m in re.finditer(rf'\b({sing_subjs})\s+({verbs_pat})\b', clean_text):
+    for m in _SVA_SING_RE.finditer(clean_text):
         subj, verb = m.group(1), m.group(2)
-        before_tokens = re.findall(r"[A-Za-z']+", clean_text[:m.start(1)])
-        if before_tokens and before_tokens[-1].lower() in _AUX_BEFORE_SUBJ:
+        m_prev = _LAST_WORD_RE.search(clean_text, 0, m.start(1))
+        if m_prev and m_prev.group(1).lower() in _AUX_BEFORE_SUBJ:
             continue
-        sugg_verb = VERB_S_MAP[verb.lower()]
+        sugg_verb = _VERB_S_MAP[verb.lower()]
         replacements.append((
             m.start(2),
             m.end(2),
@@ -610,7 +711,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 1b. 集合名词/单数主语 + 复数系动词 (如 The list of items are -> is)
-    for m in re.finditer(r'\b(The\s+(?:list|group|number|set|collection|series|sequence|variety|array)\s+of\s+[a-zA-Z0-9_\s]+?)\s+(are|were)\b', clean_text, flags=re.IGNORECASE):
+    for m in _COLLECTIVE_SVA_RE.finditer(clean_text):
         v = m.group(2)
         sugg_v = 'is' if v.lower() == 'are' else 'was'
         replacements.append((
@@ -629,22 +730,13 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
 
     # 2. 动词时态规则 (Verb Tense & Aspect)
     # 2a. 明确过去时间状语 + 一般现在时动词 (如 I go to school yesterday -> went)
-    PAST_VERBS = {
-        'go': 'went', 'see': 'saw', 'buy': 'bought', 'eat': 'ate', 'come': 'came',
-        'take': 'took', 'give': 'gave', 'make': 'made', 'get': 'got', 'have': 'had',
-        'do': 'did', 'say': 'said', 'find': 'found', 'tell': 'told', 'write': 'wrote',
-        'meet': 'met', 'leave': 'left', 'hear': 'heard', 'visit': 'visited', 'play': 'played',
-        'work': 'worked', 'call': 'called', 'ask': 'asked', 'watch': 'watched', 'finish': 'finished'
-    }
-    past_markers = r'(?:yesterday|last\s+(?:night|week|month|year|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|\b\d+\s+(?:days?|weeks?|months?|years?)\s+ago)'
-    if re.search(past_markers, clean_text, flags=re.IGNORECASE):
-        verbs_p = '|'.join(PAST_VERBS.keys())
-        for m in re.finditer(rf'\b(I|you|he|she|it|we|they|[Tt]he\s+[a-z]+)\s+({verbs_p})\b', clean_text):
+    if _PAST_MARKERS_RE.search(clean_text):
+        for m in _PAST_SUBJ_VERB_RE.finditer(clean_text):
             subj, verb = m.group(1), m.group(2)
-            before_tokens = re.findall(r"[A-Za-z']+", clean_text[:m.start(1)])
-            if before_tokens and before_tokens[-1].lower() in _AUX_BEFORE_SUBJ:
+            m_prev = _LAST_WORD_RE.search(clean_text, 0, m.start(1))
+            if m_prev and m_prev.group(1).lower() in _AUX_BEFORE_SUBJ:
                 continue
-            past_v = PAST_VERBS[verb.lower()]
+            past_v = _PAST_VERBS[verb.lower()]
             replacements.append((
                 m.start(2),
                 m.end(2),
@@ -660,7 +752,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
             ))
 
     # 2b. 条件/时间状语从句“主将从现” (when I will arrive -> when I arrive)
-    for m in re.finditer(r'\b(when|if|as soon as|before|after|until)\s+([a-zA-Z]+)\s+(will)\s+([a-zA-Z]+)\b', clean_text, flags=re.IGNORECASE):
+    for m in _COND_WILL_RE.finditer(clean_text):
         conj, subj, _, v = m.group(1), m.group(2), m.group(3), m.group(4)
         replacements.append((
             m.start(3),
@@ -678,8 +770,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
 
     # 3. 动词搭配与不定式结构 (Verb Collocations & Infinitives)
     # 3a. 动词后漏接不定式 to (如 I want go -> I want to go)
-    want_verbs = r'(?:want|hope|decide|plan|agree|refuse|promise|learn|afford|choose|expect|need)'
-    for m in re.finditer(rf'\b({want_verbs})\s+(go|do|see|buy|study|play|visit|work|come|help|find|tell|make|take|get)\b', clean_text, flags=re.IGNORECASE):
+    for m in _WANT_INF_RE.finditer(clean_text):
         v1, v2 = m.group(1), m.group(2)
         replacements.append((
             m.start(2),
@@ -696,7 +787,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 3b. 情态动词后多加 to (如 can to go -> can go)
-    for m in re.finditer(r'\b(can|could|will|would|must|should|may|might)\s+(to\s+)([a-zA-Z]+)\b', clean_text, flags=re.IGNORECASE):
+    for m in _MODAL_TO_RE.finditer(clean_text):
         modal, _, v = m.group(1), m.group(2), m.group(3)
         replacements.append((
             m.start(2),
@@ -713,7 +804,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 3c. 谓语动词重复/双重谓语 (如 I am agree -> I agree；严禁包含介词 like 以免误伤 'This tree is like a graph')
-    for m in re.finditer(r'\b(am|is|are)\s+(agree|want|need)\b', clean_text, flags=re.IGNORECASE):
+    for m in _DOUBLE_PRED_RE.finditer(clean_text):
         be_v, v = m.group(1), m.group(2)
         replacements.append((
             m.start(1),
@@ -731,15 +822,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
 
     # 4. 不定冠词与限定词智能纠偏 (Articles & Determiners)
     # 4a. 不定冠词 'a' + 元音开头单词（排除 /juː/ 音素与 one/once 等半元音词）
-    _A_VOWEL_EXCEPTIONS = frozenset({
-        "one", "once", "user", "users", "usage", "useful", "useless", "use", "used",
-        "utility", "utilities", "utilize", "ubiquitous", "union", "unify", "unified",
-        "unicode", "uniform", "unit", "units", "unique", "university", "universities",
-        "universal", "unix", "url", "urls", "usb", "udp", "uuid", "uart", "ui", "ux",
-        "european", "euler", "euclid", "euclidean", "eulogy",
-    })
-    vowel_article_pattern = r'\b([Aa])\s+([aeiouAEIOU][a-zA-Z]+)\b'
-    for m in re.finditer(vowel_article_pattern, clean_text):
+    for m in _A_VOWEL_RE.finditer(clean_text):
         art, next_word = m.group(1), m.group(2)
         nw_low = next_word.lower()
         if nw_low in _A_VOWEL_EXCEPTIONS:
@@ -765,13 +848,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 4b. 不定冠词 'an' + 辅音开头单词 (如 an book -> a book；保护 silent-h 与元音字母发音缩写 HTTP/SQL/LLM/XML)
-    _AN_CONSONANT_EXCEPTIONS = frozenset({
-        "hour", "hours", "hourly", "honest", "honestly", "honesty",
-        "honor", "honors", "honorable", "honour", "heir", "heirs", "herb", "herbs",
-    })
-    _VOWEL_SOUND_ACRONYM_INIT = frozenset("FHLMNRSX")
-    consonant_an_pattern = r'\b([Aa]n)\s+([bcdfghjklmnpqrstvwxyzBCDFGHJKLMNPQRSTVWXYZ][a-zA-Z]+)\b'
-    for m in re.finditer(consonant_an_pattern, clean_text):
+    for m in _AN_CONSONANT_RE.finditer(clean_text):
         art, next_word = m.group(1), m.group(2)
         nw_low = next_word.lower()
         if nw_low in _AN_CONSONANT_EXCEPTIONS:
@@ -794,7 +871,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 4c. 固定处所短语多加冠词 (如 go to a school -> go to school)
-    for m in re.finditer(r'\b(go\s+to\s+)(a\s+)(school|work|bed|hospital|college|university)\b', clean_text, flags=re.IGNORECASE):
+    for m in _GO_TO_A_PLACE_RE.finditer(clean_text):
         prefix, a_str, place = m.group(1), m.group(2), m.group(3)
         replacements.append((
             m.start(2),
@@ -812,9 +889,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
 
     # 5. 代词人称、格与物主代词规则 (Pronoun Errors)
     # 5a. 主语位置代词格与礼貌顺序（严格限定于句首，避免误伤介词宾语如 'Send it to me and my friend'）
-    _PRON_NOM_MAP = {"me": "I", "him": "he", "her": "she", "us": "we", "them": "they"}
-    pron_subj_pattern = r'(?:^|[.!?]\s+)([Mm]e|[Hh]im|[Hh]er|[Uu]s|[Tt]hem)\s+and\s+((?:(?:my|your|his|her|their|our|the)\s+)?[a-zA-Z]+)\b'
-    for m in re.finditer(pron_subj_pattern, clean_text):
+    for m in _PRON_SUBJ_RE.finditer(clean_text):
         pron, other = m.group(1), m.group(2).strip()
         sugg_pron = _PRON_NOM_MAP.get(pron.lower(), "I")
         sugg_full = f"{other.capitalize()} and {sugg_pron}"
@@ -833,14 +908,9 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 5b. 物主代词与主格混淆（仅在动词/介词后的宾语短语中生效，严禁把主语+实义动词 'They own houses' 改坏）
-    PRON_POSS_MAP = {
-        'they': 'their', 'he': 'his', 'she': 'her', 'it': 'its', 'you': 'your', 'we': 'our', 'i': 'my'
-    }
-    pron_pat = '|'.join(PRON_POSS_MAP.keys())
-    _PRE_POSS_TRIGGER = r'(?:do|did|does|doing|done|finish|finished|write|wrote|complete|completed|make|made|build|built|check|use|used|keep|solve|read|with|for|in|on|of|to|by|at)'
-    for m in re.finditer(rf'\b{_PRE_POSS_TRIGGER}\s+({pron_pat})\s+(own)\s+([a-zA-Z]+)\b', clean_text, flags=re.IGNORECASE):
+    for m in _PRON_POSS_RE.finditer(clean_text):
         p, own, noun = m.group(1), m.group(2), m.group(3)
-        sugg_poss = PRON_POSS_MAP[p.lower()]
+        sugg_poss = _PRON_POSS_MAP[p.lower()]
         replacements.append((
             m.start(1),
             m.end(1),
@@ -857,10 +927,9 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
 
     # 6. 介词搭配与及物动词误用 (Preposition Collocations)
     # 6a. arrive to + 地点限定词/地名 -> arrive in / at（严禁误伤不定式 'arrived to help us'）
-    _PLACE_HEADS = r'(?:the|a|an|my|our|his|her|their|your|this|that|china|beijing|shanghai|london|america|city|country|tokyo|school|airport|station|office|campus|class|room|hotel|hospital)\b'
-    for m in re.finditer(rf'\b(arrived?|arrives?)\s+(to)\s+({_PLACE_HEADS}[a-zA-Z\s]*)', clean_text, flags=re.IGNORECASE):
+    for m in _ARRIVE_TO_RE.finditer(clean_text):
         v, prep, place = m.group(1), m.group(2), m.group(3).strip()
-        sugg_prep = 'in' if any(k in place.lower() for k in ('china', 'beijing', 'shanghai', 'london', 'america', 'city', 'country', 'tokyo')) else 'at'
+        sugg_prep = 'in' if any(k in place.lower() for k in _IN_PLACE_KEYWORDS) else 'at'
         replacements.append((
             m.start(2),
             m.end(2),
@@ -876,7 +945,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 6b. different with -> different from
-    for m in re.finditer(r'\bdifferent\s+(with)\b', clean_text, flags=re.IGNORECASE):
+    for m in _DIFF_WITH_RE.finditer(clean_text):
         replacements.append((
             m.start(1),
             m.end(1),
@@ -892,7 +961,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 6c. depend of -> depend on
-    for m in re.finditer(r'\b(depends?|depended?)\s+(of)\b', clean_text, flags=re.IGNORECASE):
+    for m in _DEPEND_OF_RE.finditer(clean_text):
         v = m.group(1)
         replacements.append((
             m.start(2),
@@ -909,7 +978,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 6d. 及物动词多加介词 (discuss about -> discuss, marry with -> marry)
-    for m in re.finditer(r'\b(discuss(?:es|ed|ing)?)\s+(about)\b', clean_text, flags=re.IGNORECASE):
+    for m in _DISCUSS_ABOUT_RE.finditer(clean_text):
         v = m.group(1)
         replacements.append((
             m.start(2),
@@ -924,7 +993,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
                 "length": len(m.group(2))
             }
         ))
-    for m in re.finditer(r'\b(marry|married|marries)\s+(with)\b', clean_text, flags=re.IGNORECASE):
+    for m in _MARRY_WITH_RE.finditer(clean_text):
         v = m.group(1)
         replacements.append((
             m.start(2),
@@ -941,7 +1010,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 7. 修饰语词性规则 (行为动词 + good -> well)
-    for m in re.finditer(r'\b(sings?|speaks?|plays?|dances?|cooks?|performs?|works?|runs?)\s+(good)\b', clean_text, flags=re.IGNORECASE):
+    for m in _ADV_GOOD_RE.finditer(clean_text):
         v = m.group(1)
         replacements.append((
             m.start(2),
@@ -958,7 +1027,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 8. 双重连词 (Redundant Conjunctions: 仅限同一句内 Although ... but ...，绝不跨句误删)
-    for m in re.finditer(r'\bAlthough\b[^.!?]+\b(but)\s+', clean_text, flags=re.IGNORECASE):
+    for m in _ALTHOUGH_BUT_RE.finditer(clean_text):
         replacements.append((
             m.start(1),
             m.end(1) + 1,
@@ -974,7 +1043,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
         ))
 
     # 3. 单词级离线零延迟拼写纠错（完全杜绝长句逐词网络风暴！）
-    tokens = re.finditer(r"\b[a-zA-Z0-9_]+(?:'[a-zA-Z]+)?\b", clean_text)
+    tokens = _GRAMMAR_TOKEN_RE.finditer(clean_text)
     for t in tokens:
         word = t.group(0)
         # 数学变量、代码标识符 (如 Nx, N1, kNN, x_1) 免疫纠错
@@ -1083,7 +1152,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
                     message = match.get("message", "")
 
                     # 🌟 彻底过滤纯标点、空白符、段落排版类规则（绝不在取词卡片里搞吹毛求疵的排版报障）
-                    if any(k in rule_id for k in ("WHITESPACE", "TYPOGRAPHY", "COMMA_PARENTHESIS_WHITESPACE", "SPACE_BEFORE", "CONSECUTIVE_SPACES", "PUNCTUATION")):
+                    if any(k in rule_id for k in _LT_SKIP_RULE_SUBSTRS):
                         continue
                     if "UPPERCASE_SENTENCE_START" in rule_id or "uppercase" in message.lower() or "大写" in message:
                         continue
@@ -1113,7 +1182,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
                     if not any(c.isalnum() for c in error_word):
                         continue
                     # 2. 剥离空格及连字符后字符一模一样（如 ' .' vs '.' 或 'doom scrolling' vs 'doom-scrolling'）-> 过滤
-                    if re.sub(r'[\s\-–—]+', '', error_word).lower() == re.sub(r'[\s\-–—]+', '', sugg).lower():
+                    if _WS_HYPHEN_RE.sub('', error_word).lower() == _WS_HYPHEN_RE.sub('', sugg).lower():
                         if not (error_word == "i" and sugg == "I"):
                             continue
                     # 3. 数学/代码变量标识符 (如 Nx, N1, O(N)) -> 过滤
@@ -1127,7 +1196,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
                             continue
 
                     # 5. 🌟 拦截 LanguageTool 将手写常见连笔词荒谬脑补为偏门日常词 (如 treout -> trout 鳟鱼，orbo -> orb 球体)
-                    err_clean = re.sub(r'[^a-zA-Z0-9_]', '', error_word).lower()
+                    err_clean = _NON_ALNUM_UNDER_RE.sub('', error_word).lower()
                     if err_clean in ("treout", "treot", "treut"):
                         sugg = "treat"
                     elif err_clean in ("orbo", "obo", "orb"):
@@ -1136,7 +1205,7 @@ def check_grammar_and_spelling(text: str, allow_online: bool = True) -> Dict[str
                         sugg = "However" if error_word[0].isupper() else "however"
                     elif err_clean == "bust":
                         after_bust = clean_text[end_offset:].lstrip().lower()
-                        if after_bust.startswith(("the one", "the other", "the first", "the second", "the below", "the above", "it ", "this ", "that ", "does ", "do ", "did ")):
+                        if after_bust.startswith(_AFTER_BUST_PREFIXES):
                             sugg = "but"
                         else:
                             continue

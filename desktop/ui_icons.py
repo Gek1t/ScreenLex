@@ -244,6 +244,7 @@ def make_vector_qicon(kind: str, color: str, size: int = 16, dpr: float = 2.0) -
 
 
 _ICON_PIXMAP_CACHE: dict[tuple, QPixmap] = {}
+_RGBA_COLOR_RE = re.compile(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
 
 
 class VectorIconButton(QWidget):
@@ -259,7 +260,7 @@ class VectorIconButton(QWidget):
         s = val.strip()
         if s.lower() == "transparent":
             return QColor(0, 0, 0, 0)
-        m = re.match(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", s)
+        m = _RGBA_COLOR_RE.match(s)
         if m:
             return QColor(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
         return QColor(s)
@@ -787,23 +788,22 @@ _QPC_FREQ: float | None = None
 def _get_dwm_timing_sec() -> tuple[float, float, float] | None:
     """返回 Windows DWM (qpcVBlank_sec, refresh_period_sec, qpc_now_sec)，用于精确锁定 VBlank 相位。"""
     global _QPC_FREQ
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _Z_KERNEL32 is None or _Z_DWMAPI is None:
         return None
     try:
-        kernel32 = ctypes.windll.kernel32
         if _QPC_FREQ is None:
             fq = ctypes.c_int64()
-            if not kernel32.QueryPerformanceFrequency(ctypes.byref(fq)) or fq.value <= 0:
+            if not _Z_KERNEL32.QueryPerformanceFrequency(ctypes.byref(fq)) or fq.value <= 0:
                 return None
             _QPC_FREQ = float(fq.value)
         ti = _DWM_TIMING_INFO()
         ti.cbSize = ctypes.sizeof(_DWM_TIMING_INFO)
-        if ctypes.windll.dwmapi.DwmGetCompositionTimingInfo(None, ctypes.byref(ti)) != 0:
+        if _Z_DWMAPI.DwmGetCompositionTimingInfo(None, ctypes.byref(ti)) != 0:
             return None
         if ti.qpcRefreshPeriod <= 0:
             return None
         qnow = ctypes.c_int64()
-        kernel32.QueryPerformanceCounter(ctypes.byref(qnow))
+        _Z_KERNEL32.QueryPerformanceCounter(ctypes.byref(qnow))
         return (
             float(ti.qpcVBlank) / _QPC_FREQ,
             float(ti.qpcRefreshPeriod) / _QPC_FREQ,
@@ -878,6 +878,8 @@ def normalize_win32_process_priority():
 
 _Z_USER32 = None
 _Z_DWMAPI = None
+_Z_KERNEL32 = None
+_Z_WINMM = None
 if sys.platform == "win32":
     try:
         _Z_USER32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -919,8 +921,28 @@ if sys.platform == "win32":
             wintypes.HWND, ctypes.POINTER(_DWM_MARGINS)
         ]
         _Z_DWMAPI.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+        _Z_DWMAPI.DwmGetCompositionTimingInfo.argtypes = [
+            wintypes.HWND, ctypes.POINTER(_DWM_TIMING_INFO)
+        ]
+        _Z_DWMAPI.DwmGetCompositionTimingInfo.restype = ctypes.c_long
     except Exception:
         _Z_DWMAPI = None
+    try:
+        _Z_KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _Z_KERNEL32.QueryPerformanceFrequency.argtypes = [ctypes.POINTER(ctypes.c_int64)]
+        _Z_KERNEL32.QueryPerformanceFrequency.restype = wintypes.BOOL
+        _Z_KERNEL32.QueryPerformanceCounter.argtypes = [ctypes.POINTER(ctypes.c_int64)]
+        _Z_KERNEL32.QueryPerformanceCounter.restype = wintypes.BOOL
+    except Exception:
+        _Z_KERNEL32 = None
+    try:
+        _Z_WINMM = ctypes.WinDLL("winmm", use_last_error=True)
+        _Z_WINMM.timeBeginPeriod.argtypes = [wintypes.UINT]
+        _Z_WINMM.timeBeginPeriod.restype = wintypes.UINT
+        _Z_WINMM.timeEndPeriod.argtypes = [wintypes.UINT]
+        _Z_WINMM.timeEndPeriod.restype = wintypes.UINT
+    except Exception:
+        _Z_WINMM = None
 
 _HWND_TOPMOST = ctypes.c_void_p(-1)
 _WS_EX_TOPMOST = 0x00000008
@@ -1096,14 +1118,13 @@ def restore_topmost_if_needed(widget: QWidget, force: bool = False) -> bool:
 
 
 def _set_winmm_timer_period(enable: bool):
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _Z_WINMM is None:
         return
     try:
-        winmm = ctypes.windll.winmm
         if enable:
-            winmm.timeBeginPeriod(1)
+            _Z_WINMM.timeBeginPeriod(1)
         else:
-            winmm.timeEndPeriod(1)
+            _Z_WINMM.timeEndPeriod(1)
     except Exception:
         pass
 

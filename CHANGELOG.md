@@ -1,5 +1,20 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.8 (2026-12-21)
+
+> **YouTube 自动切集防跑偏、一键归位修复与全模块无损性能优化**：修复视频播完跳转下一集后字幕飞至顶部、「归位」按钮无响应及字幕微抖问题，并对字幕引擎、字幕悬浮窗、词典、语法、OCR 与定格交互 8 个模块完成零行为变更的热路径优化与全量 64 位 `WinDLL` 加固。
+
+- **切集防跑偏、一键归位与防抖修复（[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)、[`desktop/subtitle_window.py`](desktop/subtitle_window.py)、[`desktop/app.py`](desktop/app.py)）**：
+  - `$RE_PLAY_BTN` 补全 `Replay|重播` 暂停识别；`_UIA_PROBE_PS` 父容器兜底高度门限提至 `180px` 并在异常时加速重扫；`_apply_uia_player_rect` 与 `_is_sane_player_box` 拦截过渡态塌缩、顶部装饰及滚离视口的畸形播放器框；
+  - `_start_load_video_vid` 切换新视频时立即冻结旧视频时钟、清空残留 `native_box`、加载期隐藏旧句，并对临时加载异常增加 `5s` 重试冷却；SMTC 稳态外推死区放宽至 `0.10s`；
+  - 新增 `realign_requested` 信号与 `LiveSubtitleEngine.force_realign_position()`，`hud_pin_btn` 改为调用 `_realign_hud_position(emit_engine=True)`（无论 `auto_follow` 当前开/关均立即归位至视频底部或屏幕底部居中并强制重扫 UIA），同步覆盖 `_toggle_auto_follow` 恢复态与 `_reset_hud_settings`；`mode == "transcript"` 下优先锁定合法 `player_box`；
+  - `_sync_hud_hover_geometry` 补齐底边钳制并将触发阈值放宽至 `4px`，`_apply_smooth_step` 对 `<= 4px` DWM pad 变动直接落定止抖，`_follow_player_box` 高度硬跳阈值放宽至 `12px`。
+- **热路径性能与架构整洁优化（8 个核心模块）**：
+  - **`desktop/subtitle_engine.py`**：抽取 `_reset_uia_rate_anchor_locked()` / `_reset_uia_sync_state_locked()` 合并 11 处重复状态重置块；预编译 30+ 高频正则；`find_segment_index_at_time` 在 `n > 16` 时升级为 `O(log N)` 二分查找（1,000 段 × 3,000 次 `112.41 ms → 3.37 ms`，`29.4×`）；
+  - **`desktop/subtitle_window.py`**：`update_subtitle_data` 脏标志门控跳过无变化帧重复写入/QSS/布局重算（`13.0×`）；`measure_height_for_width` 增加同宽只读缓存（`225.9×`）；`_plate_path_cache` 缓存阶梯托板路径；`analyze_backdrop_contrast` 增加 `alpha=0` 快路径（`1.82×`）与 `_compute_clutter_and_dom_bg` 布尔上升沿提前判定（`1.19×`）；抽取圆角禁用/亮度/按钮组/定时器清理复用方法并修复切视图漏停 `_deferred_backdrop_timer`；
+  - **`desktop/dictionary_service.py` / `desktop/grammar_checker.py`**：预编译短语/预处理/移动端解析/IPA 与全部语法规则正则及常量集合，`extract_key_phrases` 增加子串快速跳过（`1.98×`），`check_grammar_and_spelling(allow_online=False)` 提速 `1.67×`，`_resolve_word_phonetics` 单次记忆化 SQLite 音标查询，`_http_post_keepalive` 补充 `try/finally: resp.close()`；
+  - **`desktop/win_ocr.py` / `desktop/freeze_overlay.py` / `desktop/ui_icons.py` / `desktop/app.py`**：修复 `win_ocr.py` 在线手写路径缺显式 `urllib.error` 导入并改用 `ProxyHandler({})` 直连 opener；清零全仓库 `desktop/*.py` 裸 `ctypes.windll.*` 调用，统一改为显式签名 64 位 `WinDLL(..., use_last_error=True)`；缓存包围盒/词法判定、复用拖拽闭合距离并将 `QPolygon` 移至顶层导入。
+
 ## v2.4.7 (2026-12-21)
 
 > **YouTube 暂停与倍速切换零延迟同步（Windows SMTC 融合 + 快轮询）**：彻底消除暂停后字幕继续推进、倍速切换需等待 7–11 秒以及 `1.1x`/`0.25x` 等倍速无法准确识别的延迟与失配问题，保持零新增第三方依赖。

@@ -1,3 +1,4 @@
+import ctypes
 import re
 import os
 import html
@@ -19,6 +20,22 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional, Callable, Tuple
 from .grammar_checker import check_spelling, check_grammar_and_spelling, CORE_VOCAB
 from .offline_dict import lookup_offline_dict
+
+_WINMM_MCI = None
+if os.name == "nt":
+    try:
+        from ctypes import wintypes
+        _winmm_dll = ctypes.WinDLL("winmm", use_last_error=True)
+        _winmm_dll.mciSendStringW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPWSTR,
+            wintypes.UINT,
+            wintypes.HANDLE,
+        ]
+        _winmm_dll.mciSendStringW.restype = wintypes.DWORD
+        _WINMM_MCI = _winmm_dll.mciSendStringW
+    except Exception:
+        _WINMM_MCI = None
 
 # 学术高频词汇标签库 (AWL / IELTS)
 ACADEMIC_TAGS = {
@@ -970,6 +987,72 @@ _CURATED_PHRASE_PATTERNS = [
     (r"\binstead\s+of\b", None),
 ]
 
+_COMPILED_CURATED_PHRASE_PATTERNS = tuple(
+    re.compile(pat, flags=re.IGNORECASE) for pat, _ in _CURATED_PHRASE_PATTERNS
+)
+_KNOWN_MULTI_PHRASES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = tuple(
+    (pk, re.compile(rf"(?<![A-Za-z0-9]){re.escape(pk)}(?![A-Za-z0-9])"))
+    for pk in sorted(
+        {k for k in (*OFFLINE_DEFS.keys(), *ACADEMIC_TAGS.keys()) if " " in k or "-" in k},
+        key=len,
+        reverse=True,
+    )
+)
+_EXTRACT_QUOTE_PATTERNS = (
+    re.compile(r'["“]([^"”\n]{2,60})["”]'),
+    re.compile(r"(?:^|(?<=[\s\(\[\{,;:]))['‘]([^'\n’]{2,60}?)['’](?=$|[\s\)\]\},.;:!?])"),
+)
+_EXTRACT_NORM_RE = re.compile(r"[\s\-–—]+")
+_HYPHEN_COMPOUND_RE = re.compile(r"\b[a-zA-Z]{2,}-[a-zA-Z]{2,}(?:-[a-zA-Z]{2,})?\b")
+
+_WS_HYPHEN_STRIP_RE = re.compile(r"[\s\-]+")
+_SEMI_SPLIT_RE = re.compile(r"[;；]")
+_POS_DEF_RE = re.compile(r"^([a-zA-Z]+\.)\s*(.+)$")
+_CLEAN_ALLOWED_RE = re.compile(r'[^a-zA-Z0-9\s\-_\'\"“”‘’\(\)\[\]\{\}\,\.\:\;\?\!\/\^\+\=\*\<\>\%]')
+_WHITESPACE_RE = re.compile(r'\s+')
+_EDGE_PUNCT_RE = re.compile(r'^[\s\.\,\:\;\?\!\'\"“”‘’\/\-]+|[\s\.\,\:\;\?\!\'\"“”‘’\/\-]+$')
+_YD_MOBILE_UL_RE = re.compile(r'<ul[^>]*id=["\']translateResult["\'][^>]*>(.*?)</ul>', re.S)
+_YD_MOBILE_LI_RE = re.compile(r"<li[^>]*>(.*?)</li>", re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LEADING_BRACKET_TAG_RE = re.compile(r'^\[[^\]]+\]\s*')
+_IPA_SPLIT_RE = re.compile(r"[;；,]")
+_IPA_PAREN_TAIL_RE = re.compile(r"\([^)]*\)$")
+_CTX_UMB_ROF_RE = re.compile(r'\bumb\s+rof\b', flags=re.IGNORECASE)
+_CTX_THE_UMB_RE = re.compile(r'\bThe\s+umb\b', flags=re.IGNORECASE)
+_CTX_ACH_PASS_RE = re.compile(r'\bach\s+pass\b', flags=re.IGNORECASE)
+_POSS_SUFFIX_RE = re.compile(r"['’]s\b")
+_PHRASE_FIRST_WORD_RE = re.compile(r"\b([a-zA-Z]+)\s+")
+_SPEAK_CLEAN_RE = re.compile(r"[^a-zA-Z\s\-']")
+_SPEAK_SAFE_NAME_RE = re.compile(r"[\s\-']+")
+
+_PREP_ADV_SENT_START_RE = re.compile(
+    r'(^|[.!?]\s+)(At first|However|In addition|First of all|For example|Therefore|Moreover|To begin with|In general|Furthermore)\.\s+',
+    flags=re.IGNORECASE,
+)
+_PREP_HADCOME_RE = re.compile(r'\bhad(?:Come|come|cowe|Gome)\b', flags=re.IGNORECASE)
+_PREP_CONTRACTION_SPACE_RE = re.compile(r"\b([a-zA-Z]+)\s+n['’]t\b", flags=re.IGNORECASE)
+_PREP_ABOVE_VE_RE = re.compile(r'\b(?:Orb|Orbo|Obo)\s+ve\b', flags=re.IGNORECASE)
+_PREP_ABOVE_ONE_RE = re.compile(r'\b(?:Orb|Orbo|Obo)\s+one\b', flags=re.IGNORECASE)
+_PREP_TREOUT_RE = re.compile(r'\b(?:treout|treot|treut)\b', flags=re.IGNORECASE)
+_PREP_OWEVER_RE = re.compile(r'\b[io]wever\b', flags=re.IGNORECASE)
+_PREP_SHOULO_RE = re.compile(r'\bshoulo\b', flags=re.IGNORECASE)
+_PREP_OC_BIGO_RE = re.compile(r'\bOC([A-Za-z0-9_]+)\)')
+_PREP_O_BIGO_RE = re.compile(r'\bO\(([A-Za-z0-9_]+)\)')
+
+
+def _rep_hadcome(m: "re.Match[str]") -> str:
+    raw = m.group(0)
+    return "Had some" if raw[0].isupper() else "had some"
+
+
+def _rep_owever(m: "re.Match[str]") -> str:
+    return "However" if m.group(0)[0].isupper() else "however"
+
+
+def _rep_big_o(m: "re.Match[str]") -> str:
+    return f"O({m.group(1).upper()})"
+
+
 _PHRASAL_VERB_REGEX = re.compile(
     r"\b(?:break|keep|set|take|make|give|get|turn|bring|put|come|go|look|find|hold|pull|push|run|"
     r"stand|step|work|cut|fall|hand|hang|lay|pass|pick|pay|play|call|clear|close|count|draw|drop|"
@@ -1011,20 +1094,16 @@ def extract_key_phrases(text: str) -> List[str]:
             return
         if not any(c.isascii() and c.isalpha() for c in cand):
             return
-        norm = re.sub(r"[\s\-–—]+", " ", cand.lower()).strip()
+        norm = _EXTRACT_NORM_RE.sub(" ", cand.lower()).strip()
         if norm in seen_norm:
             return
         seen_norm.add(norm)
         results.append(cand)
 
     # 1. 优先提取引号强调的短语或新词（如 'doom scrolling.' -> doom scrolling）
-    quote_patterns = [
-        r'["“]([^"”\n]{2,60})["”]',
-        r"(?:^|(?<=[\s\(\[\{,;:]))['‘]([^'\n’]{2,60}?)['’](?=$|[\s\)\]\},.;:!?])",
-    ]
     quoted_hits: List[tuple[int, str]] = []
-    for qp in quote_patterns:
-        for m in re.finditer(qp, work_text):
+    for qp in _EXTRACT_QUOTE_PATTERNS:
+        for m in qp.finditer(work_text):
             quoted_hits.append((m.start(), m.group(1)))
     quoted_hits.sort(key=lambda x: x[0])
     for _, q_str in quoted_hits:
@@ -1033,16 +1112,12 @@ def extract_key_phrases(text: str) -> List[str]:
             return results[:4]
 
     # 2. 匹配内置学术/高频多词短语（按长度降序避免子短语截断）
-    known_multi = sorted(
-        {k for k in list(OFFLINE_DEFS.keys()) + list(ACADEMIC_TAGS.keys()) if " " in k or "-" in k},
-        key=len,
-        reverse=True,
-    )
     text_lower = work_text.lower()
     known_hits: List[tuple[int, str]] = []
-    for phrase_key in known_multi:
-        pat = rf"(?<![A-Za-z0-9]){re.escape(phrase_key)}(?![A-Za-z0-9])"
-        for m in re.finditer(pat, text_lower):
+    for phrase_key, rx in _KNOWN_MULTI_PHRASES:
+        if phrase_key not in text_lower:
+            continue
+        for m in rx.finditer(text_lower):
             known_hits.append((m.start(), work_text[m.start():m.end()]))
     known_hits.sort(key=lambda x: x[0])
     for _, k_str in known_hits:
@@ -1052,8 +1127,8 @@ def extract_key_phrases(text: str) -> List[str]:
 
     # 3. 匹配常见固定搭配、习语及动词短语（如 break free, figure out）
     colloc_hits: List[tuple[int, str]] = []
-    for pat, _ in _CURATED_PHRASE_PATTERNS:
-        for m in re.finditer(pat, work_text, flags=re.IGNORECASE):
+    for rx in _COMPILED_CURATED_PHRASE_PATTERNS:
+        for m in rx.finditer(work_text):
             colloc_hits.append((m.start(), m.group(0)))
     for m in _PHRASAL_VERB_REGEX.finditer(work_text):
         colloc_hits.append((m.start(), m.group(0)))
@@ -1064,7 +1139,7 @@ def extract_key_phrases(text: str) -> List[str]:
             return results[:4]
 
     # 4. 匹配连字符复合词（如 doom-scrolling, real-time）
-    for m in re.finditer(r"\b[a-zA-Z]{2,}-[a-zA-Z]{2,}(?:-[a-zA-Z]{2,})?\b", work_text):
+    for m in _HYPHEN_COMPOUND_RE.finditer(work_text):
         _add_candidate(m.group(0))
         if len(results) >= 4:
             return results[:4]
@@ -1117,12 +1192,12 @@ def _lookup_phrase_online(phrase: str) -> Dict[str, str]:
             entries = data.get("data", {}).get("entries", [])
             if entries and entries[0].get("explain"):
                 matched_entry = entries[0].get("entry", "").strip().lower()
-                norm_matched = re.sub(r"[\s\-]+", "", matched_entry)
-                norm_phrase = re.sub(r"[\s\-]+", "", phrase.lower())
+                norm_matched = _WS_HYPHEN_STRIP_RE.sub("", matched_entry)
+                norm_phrase = _WS_HYPHEN_STRIP_RE.sub("", phrase.lower())
                 if norm_matched == norm_phrase or (is_multi and matched_entry == phrase.lower()):
                     explain = entries[0]["explain"].strip()
-                    first_part = re.split(r"[;；]", explain)[0].strip()
-                    m = re.match(r"^([a-zA-Z]+\.)\s*(.+)$", first_part)
+                    first_part = _SEMI_SPLIT_RE.split(explain, 1)[0].strip()
+                    m = _POS_DEF_RE.match(first_part)
                     if m:
                         return {"phrase": phrase, "pos": m.group(1), "cn": m.group(2).strip()}
                     return {"phrase": phrase, "pos": default_pos, "cn": first_part}
@@ -1152,13 +1227,13 @@ def clean_input_text(raw: str) -> str:
         ch for ch in unicodedata.normalize("NFKD", (raw or "").strip())
         if unicodedata.category(ch) != "Mn"
     )
-    cleaned = re.sub(r'[^a-zA-Z0-9\s\-_\'\"“”‘’\(\)\[\]\{\}\,\.\:\;\?\!\/\^\+\=\*\<\>\%]', '', normalized)
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    cleaned = _CLEAN_ALLOWED_RE.sub('', normalized)
+    cleaned = _WHITESPACE_RE.sub(' ', cleaned).strip()
     # 🌟 剥离首尾多余句读标点（如 'Triangle.' -> 'Triangle', 'The lookup time is O(1).' -> 'The lookup time is O(1)'）
     # 严禁破坏末尾配对括号（如 O(1), F(n-1)）及词内撇号（Pascal's）/连字符（one-way）
     while cleaned:
         prev = cleaned
-        cleaned = re.sub(r'^[\s\.\,\:\;\?\!\'\"“”‘’\/\-]+|[\s\.\,\:\;\?\!\'\"“”‘’\/\-]+$', '', cleaned)
+        cleaned = _EDGE_PUNCT_RE.sub('', cleaned)
         for op, cl in (('(', ')'), ('[', ']'), ('{', '}')):
             if len(cleaned) >= 2 and cleaned[0] == op and cleaned[-1] == cl and _is_balanced_inner(cleaned[1:-1], op, cl):
                 cleaned = cleaned[1:-1].strip()
@@ -1519,9 +1594,15 @@ def _http_post_keepalive(
         try:
             conn.request("POST", path, body=body, headers=req_headers)
             resp = conn.getresponse()
-            raw = resp.read()
-            status = getattr(resp, "status", 200)
-            will_close = getattr(resp, "will_close", False)
+            try:
+                raw = resp.read()
+                status = getattr(resp, "status", 200)
+                will_close = getattr(resp, "will_close", False)
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if status >= 400:
                 try:
                     conn.close()
@@ -1582,12 +1663,12 @@ def _parse_youdao_mobile_translate(raw: bytes) -> List[str]:
     """解析 m.youdao.com/translate 响应（支持单词、短语、长句与 \\n 分行批量翻译）。"""
     try:
         txt = raw.decode("utf-8", "ignore")
-        m = re.search(r'<ul[^>]*id=["\']translateResult["\'][^>]*>(.*?)</ul>', txt, re.S)
+        m = _YD_MOBILE_UL_RE.search(txt)
         if not m:
             return []
         lines: List[str] = []
-        for item in re.findall(r"<li[^>]*>(.*?)</li>", m.group(1), re.S):
-            plain = html.unescape(re.sub(r"<[^>]+>", "", item))
+        for item in _YD_MOBILE_LI_RE.findall(m.group(1)):
+            plain = html.unescape(_HTML_TAG_RE.sub("", item))
             for line in plain.splitlines():
                 s = line.strip()
                 if s:
@@ -1843,7 +1924,7 @@ def translate_text(text: str) -> str:
                     matched_entry = entries[0].get("entry", "").strip()
                     if matched_entry.lower() == clean.lower():
                         exp = entries[0]["explain"].strip()
-                        clean_exp = re.sub(r'^\[[^\]]+\]\s*', '', exp)
+                        clean_exp = _LEADING_BRACKET_TAG_RE.sub('', exp)
                         if clean_exp:
                             _cache_set(clean, clean_exp)
                             return clean_exp
@@ -2089,7 +2170,7 @@ def _inflect_ipa_s(ipa: str, from_ves: bool = False) -> str:
     raw = (ipa or "").strip().strip("/[]").strip()
     if not raw:
         return ""
-    head = re.split(r"[;；,]", raw)[0].strip()
+    head = _IPA_SPLIT_RE.split(raw, 1)[0].strip()
     if not head or head.endswith("-"):
         return f"/{raw}/"
     # 英式音标末尾的插音提示 (r)（如 ˈɔːkɪstreɪtə(r)）加 -s 时不发音，直接剥离后接 /z/
@@ -2097,7 +2178,7 @@ def _inflect_ipa_s(ipa: str, from_ves: bool = False) -> str:
         head = head[:-3].strip()
     if from_ves and head.endswith("f"):
         head = head[:-1] + "v"
-    probe = re.sub(r"\([^)]*\)$", "", head).strip() or head
+    probe = _IPA_PAREN_TAIL_RE.sub("", head).strip() or head
     suffix = "z"
     if probe.endswith(_IPA_SIBILANTS):
         suffix = "ɪz"
@@ -2110,12 +2191,12 @@ def _inflect_ipa_ed(ipa: str) -> str:
     raw = (ipa or "").strip().strip("/[]").strip()
     if not raw:
         return ""
-    head = re.split(r"[;；,]", raw)[0].strip()
+    head = _IPA_SPLIT_RE.split(raw, 1)[0].strip()
     if not head or head.endswith("-"):
         return f"/{raw}/"
     if head.endswith("(r)"):
         head = head[:-3].strip()
-    probe = re.sub(r"\([^)]*\)$", "", head).strip() or head
+    probe = _IPA_PAREN_TAIL_RE.sub("", head).strip() or head
     if probe.endswith(("t", "d")):
         suffix = "ɪd"
     elif probe.endswith(("p", "k", "f", "θ", "s", "ʃ", "tʃ", "ʧ")):
@@ -2129,7 +2210,7 @@ def _inflect_ipa_ing(ipa: str) -> str:
     raw = (ipa or "").strip().strip("/[]").strip()
     if not raw:
         return ""
-    head = re.split(r"[;；,]", raw)[0].strip()
+    head = _IPA_SPLIT_RE.split(raw, 1)[0].strip()
     if not head or head.endswith("-"):
         return f"/{raw}/"
     if head.endswith("(r)"):
@@ -2143,7 +2224,7 @@ def _inflect_ipa_agent(uk: str, us: str) -> Tuple[str, str]:
         raw = (src or "").strip().strip("/[]").strip()
         if not raw:
             return ""
-        head = re.split(r"[;；,]", raw)[0].strip()
+        head = _IPA_SPLIT_RE.split(raw, 1)[0].strip()
         if not head or head.endswith("-"):
             return f"/{raw}/"
         # 在元音后缀 -ə(r)/-ər 前，英式连读 (r) 必须显性发 /r/（如 explore -> /ɪkˈsplɔːrə(r)/, render -> /ˈrendərə(r)/）
@@ -2162,7 +2243,7 @@ def _append_ipa_suffix(ipa: str, suffix: str) -> str:
     raw = (ipa or "").strip().strip("/[]").strip()
     if not raw:
         return ""
-    head = re.split(r"[;；,]", raw)[0].strip()
+    head = _IPA_SPLIT_RE.split(raw, 1)[0].strip()
     if not head or head.endswith("-"):
         return f"/{raw}/"
     if head.endswith("(r)"):
@@ -2343,14 +2424,22 @@ def _resolve_word_phonetics(
             cands.append((cand, kind))
 
     # 优先排序：命中本地离线库或 CORE_VOCAB 的真实词干排在前面，避免把 3 次 HTTP 预算耗在 unwrappe/reloade 等假词干上
+    has_local_cache: Dict[str, bool] = {}
+
     def _has_local_phon(w_low: str) -> bool:
         if w_low in OFFLINE_DEFS or _phone_cache_get(w_low) is not None:
+            has_local_cache[w_low] = True
             return True
+        cached = has_local_cache.get(w_low)
+        if cached is not None:
+            return cached
         try:
             h = lookup_offline_dict(w_low)
-            return bool(h and h.get("phonetic"))
+            res = bool(h and h.get("phonetic"))
         except Exception:
-            return False
+            res = False
+        has_local_cache[w_low] = res
+        return res
 
     def _cand_priority(item: Tuple[str, str]) -> int:
         cl = item[0].lower()
@@ -2428,11 +2517,11 @@ def lookup_fast(word: str, context_sentence: str = "") -> Dict[str, Any]:
 
     # 若语境例句包含此类腐蚀词块，同步智能纠偏语境
     if context_sentence and "umb rof" in context_sentence.lower():
-        context_sentence = re.sub(r'\bumb\s+rof\b', 'number of', context_sentence, flags=re.IGNORECASE)
+        context_sentence = _CTX_UMB_ROF_RE.sub('number of', context_sentence)
     elif context_sentence and "umb" in context_sentence.lower():
-        context_sentence = re.sub(r'\bThe\s+umb\b', 'The number', context_sentence, flags=re.IGNORECASE)
+        context_sentence = _CTX_THE_UMB_RE.sub('The number', context_sentence)
     if context_sentence and "ach pass" in context_sentence.lower():
-        context_sentence = re.sub(r'\bach\s+pass\b', 'each pass', context_sentence, flags=re.IGNORECASE)
+        context_sentence = _CTX_ACH_PASS_RE.sub('each pass', context_sentence)
 
     word_count = len(clean.split())
     target_lookup_word = clean
@@ -2465,9 +2554,9 @@ def lookup_fast(word: str, context_sentence: str = "") -> Dict[str, Any]:
     # 针对 2~4 词短语自适应还原（如 'pascal triangle' vs "pascal's triangle", 'lecture notes' vs 'lecture note'）
     if not local and not offline_db_hit and 2 <= word_count <= 4:
         p_cands = []
-        p_no_poss = re.sub(r"['’]s\b", "", clean_lower).strip()
+        p_no_poss = _POSS_SUFFIX_RE.sub("", clean_lower).strip()
         p_cands.append(p_no_poss)
-        p_with_poss = re.sub(r"\b([a-zA-Z]+)\s+", r"\1's ", clean_lower, count=1).strip()
+        p_with_poss = _PHRASE_FIRST_WORD_RE.sub(r"\1's ", clean_lower, count=1).strip()
         p_cands.append(p_with_poss)
         if clean_lower.endswith("s"):
             p_cands.append(clean_lower[:-1])
@@ -2702,32 +2791,24 @@ def preprocess_for_translation(text: str) -> str:
     if not text:
         return ""
     # 支持全文开头及句内各分句开头的状语破句修复
-    t = re.sub(
-        r'(^|[.!?]\s+)(At first|However|In addition|First of all|For example|Therefore|Moreover|To begin with|In general|Furthermore)\.\s+',
-        r'\1\2, ',
-        text,
-        flags=re.IGNORECASE
-    )
-    def _rep_hadcome(m):
-        raw = m.group(0)
-        return "Had some" if raw[0].isupper() else "had some"
-    t = re.sub(r'\bhad(?:Come|come|cowe|Gome)\b', _rep_hadcome, t, flags=re.IGNORECASE)
+    t = _PREP_ADV_SENT_START_RE.sub(r'\1\2, ', text)
+    t = _PREP_HADCOME_RE.sub(_rep_hadcome, t)
 
     # 算法手写笔记高频 OCR 畸变修正，防止机翻产生荒谬语义
     # 1. 简缩词与空格修拢: "does n't" -> "doesn't"
-    t = re.sub(r"\b([a-zA-Z]+)\s+n['’]t\b", r"\1n't", t, flags=re.IGNORECASE)
+    t = _PREP_CONTRACTION_SPACE_RE.sub(r"\1n't", t)
     # 2. Orb ve / Orbo ve -> Above
-    t = re.sub(r'\b(?:Orb|Orbo|Obo)\s+ve\b', 'Above', t, flags=re.IGNORECASE)
-    t = re.sub(r'\b(?:Orb|Orbo|Obo)\s+one\b', 'Above, one', t, flags=re.IGNORECASE)
+    t = _PREP_ABOVE_VE_RE.sub('Above', t)
+    t = _PREP_ABOVE_ONE_RE.sub('Above, one', t)
     # 3. treout -> treat (动词原形规范，避免单复数假定冲突)
-    t = re.sub(r'\b(?:treout|treot|treut)\b', 'treat', t, flags=re.IGNORECASE)
-    # 4. owever / iowever -> however (闭包自适应保全大小写)
-    t = re.sub(r'\b[io]wever\b', lambda m: 'However' if m.group(0)[0].isupper() else 'however', t, flags=re.IGNORECASE)
+    t = _PREP_TREOUT_RE.sub('treat', t)
+    # 4. owever / iowever -> however (自适应保全大小写)
+    t = _PREP_OWEVER_RE.sub(_rep_owever, t)
     # 5. shoulo -> should
-    t = re.sub(r'\bshoulo\b', 'should', t, flags=re.IGNORECASE)
+    t = _PREP_SHOULO_RE.sub('should', t)
     # 6. Big-O 标记规范化：仅修复明确的 OC...) 括号畸变与完整单符号 O(n)，绝不破坏 O(log n)/O(n^2)/OCR/OCaml！
-    t = re.sub(r'\bOC([A-Za-z0-9_]+)\)', lambda m: f"O({m.group(1).upper()})", t)
-    t = re.sub(r'\bO\(([A-Za-z0-9_]+)\)', lambda m: f"O({m.group(1).upper()})", t)
+    t = _PREP_OC_BIGO_RE.sub(_rep_big_o, t)
+    t = _PREP_O_BIGO_RE.sub(_rep_big_o, t)
     return t
 
 def enrich_lookup_sync(fast_data: Dict[str, Any], on_partial_update: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
@@ -2869,16 +2950,16 @@ def enrich_lookup_sync(fast_data: Dict[str, Any], on_partial_update: Optional[Ca
                 entries = data.get("data", {}).get("entries", [])
                 if entries:
                     suggested_entry = entries[0].get("entry", "").strip()
-                    clean_norm = re.sub(r"[\s\-]+", "", clean_lower)
-                    sugg_norm = re.sub(r"[\s\-]+", "", suggested_entry.lower())
-                    lemma_norms = {re.sub(r"[\s\-]+", "", c.lower()) for c, _ in _generate_lemma_candidates(clean)}
+                    clean_norm = _WS_HYPHEN_STRIP_RE.sub("", clean_lower)
+                    sugg_norm = _WS_HYPHEN_STRIP_RE.sub("", suggested_entry.lower())
+                    lemma_norms = {_WS_HYPHEN_STRIP_RE.sub("", c.lower()) for c, _ in _generate_lemma_candidates(clean)}
                     # 仅当返回词头与查询词精确匹配（忽略空格/连字符）或为其合法屈折原形时才采纳 explain，防止 foo->food 错词串扰
                     if suggested_entry and (sugg_norm == clean_norm or sugg_norm in lemma_norms):
                         explain = entries[0].get("explain", "")
                         if explain:
-                            parts = [p.strip() for p in re.split(r'[;；]', explain) if p.strip()]
+                            parts = [p.strip() for p in _SEMI_SPLIT_RE.split(explain) if p.strip()]
                             for part in parts[:4]:
-                                m = re.match(r'^([a-zA-Z]+\.)\s*(.+)$', part)
+                                m = _POS_DEF_RE.match(part)
                                 if m:
                                     defs_res.append({"pos": m.group(1), "cn": m.group(2), "en": ""})
                                 else:
@@ -3151,25 +3232,26 @@ def _prune_audio_cache():
 
 def _play_mci_audio(file_path: str, my_seq: int):
     """在持有 MCI alias 的同一线程内轮询播放状态与新播放序号，严格遵守 WinMM 线程亲和性并支持秒级切音中断。"""
-    import ctypes
     import random
-    winmm = ctypes.windll.winmm
+    mci_send = _WINMM_MCI
+    if mci_send is None:
+        raise RuntimeError("WinMM mciSendStringW unavailable")
     alias = f"vox_{int(time.time() * 1000)}_{random.randint(100, 999)}"
     status_buf = ctypes.create_unicode_buffer(64)
     try:
-        rc_open = winmm.mciSendStringW(f'open "{file_path}" type mpegvideo alias {alias}', None, 0, 0)
+        rc_open = mci_send(f'open "{file_path}" type mpegvideo alias {alias}', None, 0, None)
         if rc_open != 0:
             raise RuntimeError(f"MCI open failed: {rc_open}")
-        rc_play = winmm.mciSendStringW(f'play {alias}', None, 0, 0)
+        rc_play = mci_send(f'play {alias}', None, 0, None)
         if rc_play != 0:
             raise RuntimeError(f"MCI play failed: {rc_play}")
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             with _SPEAK_SEQ_LOCK:
                 if my_seq != _SPEAK_SEQ:
-                    winmm.mciSendStringW(f"stop {alias}", None, 0, 0)
+                    mci_send(f"stop {alias}", None, 0, None)
                     return
-            rc_st = winmm.mciSendStringW(f"status {alias} mode", status_buf, len(status_buf), 0)
+            rc_st = mci_send(f"status {alias} mode", status_buf, len(status_buf), None)
             if rc_st != 0:
                 break
             mode = status_buf.value.strip().lower()
@@ -3177,7 +3259,7 @@ def _play_mci_audio(file_path: str, my_seq: int):
                 break
             time.sleep(0.02)
     finally:
-        winmm.mciSendStringW(f'close {alias}', None, 0, 0)
+        mci_send(f'close {alias}', None, 0, None)
 
 
 def speak_word(word: str, accent: str = "us"):
@@ -3188,7 +3270,7 @@ def speak_word(word: str, accent: str = "us"):
     优先播放本地高保真真人录音缓存（0 延迟），并发切音互斥，无网/坏音频时自动降级至 Windows SAPI
     """
     global _SPEAK_SEQ
-    clean = re.sub(r"[^a-zA-Z\s\-']", "", (word or "")).strip()
+    clean = _SPEAK_CLEAN_RE.sub("", (word or "")).strip()
     if not clean:
         return
     with _SPEAK_SEQ_LOCK:
@@ -3197,7 +3279,7 @@ def speak_word(word: str, accent: str = "us"):
 
     def _run():
         accent_type = 1 if accent.lower() == "uk" else 2
-        safe_name = re.sub(r"[\s\-']+", "_", clean.lower()).strip("_") or "word"
+        safe_name = _SPEAK_SAFE_NAME_RE.sub("_", clean.lower()).strip("_") or "word"
         file_name = f"{safe_name}_{accent.lower()}.mp3"
         cached_path = os.path.join(AUDIO_CACHE_DIR, file_name)
 
