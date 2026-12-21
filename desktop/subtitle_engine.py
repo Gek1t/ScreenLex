@@ -2469,6 +2469,7 @@ def extract_player_timestamp_sec(raw_text: str) -> Optional[float]:
 
 
 _UIA_PROBE_PS = r"""
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -2486,6 +2487,82 @@ $C_TXT  = New-Object System.Windows.Automation.PropertyCondition($P_TYPE, [Syste
 $C_BTN  = New-Object System.Windows.Automation.PropertyCondition($P_TYPE, [System.Windows.Automation.ControlType]::Button)
 $C_BILI_PLAYER = New-Object System.Windows.Automation.PropertyCondition($P_NAME, '哔哩哔哩播放器')
 $C_YT_PLAYER   = New-Object System.Windows.Automation.PropertyCondition($P_NAME, 'YouTube Video Player')
+$RE_PLAY_BTN   = '^(?:Play|播放|继续播放)(?:\s*[\(（](?:keyboard shortcut\s+|键盘快捷键\s*)?[kK][\)）]|\s+keyboard shortcut\s+[kK]|\s+键盘快捷键\s*[kK])?$'
+$RE_PAUSE_BTN  = '^(?:Pause|暂停)(?:\s*[\(（](?:keyboard shortcut\s+|键盘快捷键\s*)?[kK][\)）]|\s+keyboard shortcut\s+[kK]|\s+键盘快捷键\s*[kK])?$'
+$UNIX_EPOCH    = New-Object DateTimeOffset(1970, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+
+$script:smtcMgr = $null
+$script:smtcAsTask = $null
+$script:smtcMediaPropsType = $null
+$script:smtcMetaCache = @{}
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+    $script:smtcMediaPropsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType=WindowsRuntime]
+    $script:smtcAsTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    if ($script:smtcAsTask) {
+        $op = $mgrType::RequestAsync()
+        $task = $script:smtcAsTask.MakeGenericMethod($mgrType).Invoke($null, @($op))
+        if ($task.Wait(1500)) {
+            $script:smtcMgr = $task.GetAwaiter().GetResult()
+        }
+    }
+} catch {
+    $script:smtcMgr = $null
+}
+
+function Get-SmtcSessions([bool]$refreshMeta) {
+    $out = New-Object System.Collections.Generic.List[object]
+    if (-not $script:smtcMgr) { return @() }
+    try {
+        $now = [DateTimeOffset]::UtcNow
+        $nowMs = [long][Math]::Floor(($now - $UNIX_EPOCH).TotalMilliseconds)
+        $sessions = $script:smtcMgr.GetSessions()
+        foreach ($s in $sessions) {
+            try {
+                $app = [string]$s.SourceAppUserModelId
+                $info = $s.GetPlaybackInfo()
+                $tl = $s.GetTimelineProperties()
+                $status = if ($info) { [string]$info.PlaybackStatus } else { '' }
+                $rate = if ($info -and $null -ne $info.PlaybackRate) { [double]$info.PlaybackRate } else { $null }
+                $pos = if ($tl) { [double]$tl.Position.TotalSeconds } else { $null }
+                $end = if ($tl) { [double]$tl.EndTime.TotalSeconds } else { 0.0 }
+                $age = -1.0
+                $updMs = $null
+                if ($tl -and $null -ne $tl.LastUpdatedTime -and $tl.LastUpdatedTime.Year -ge 2000) {
+                    $age = [double](($now - $tl.LastUpdatedTime).TotalSeconds)
+                    $updMs = [long][Math]::Floor(($tl.LastUpdatedTime - $UNIX_EPOCH).TotalMilliseconds)
+                }
+                $endKey = [long][Math]::Round($end * 1000)
+                $mKey = "$app|$endKey"
+                $cached = $script:smtcMetaCache[$mKey]
+                $title = ''
+                $needMeta = $refreshMeta -or (-not $cached) -or (($nowMs - $cached.Ts) -ge $(if ($cached.Title) { 2500 } else { 800 }))
+                if ($needMeta -and $script:smtcAsTask -and $script:smtcMediaPropsType) {
+                    try {
+                        $mpOp = $s.TryGetMediaPropertiesAsync()
+                        $mpTask = $script:smtcAsTask.MakeGenericMethod($script:smtcMediaPropsType).Invoke($null, @($mpOp))
+                        if ($mpTask.Wait(150)) {
+                            $mp = $mpTask.GetAwaiter().GetResult()
+                            if ($mp) { $title = [string]$mp.Title }
+                        }
+                    } catch {}
+                    $script:smtcMetaCache[$mKey] = @{ Title=$title; Ts=$nowMs }
+                } elseif ($cached) {
+                    $title = [string]$cached.Title
+                }
+                if ($script:smtcMetaCache.Count -gt 32) { $script:smtcMetaCache.Clear() }
+                $out.Add([ordered]@{
+                    app=$app; title=$title; status=$status; rate=$rate;
+                    pos=$pos; end=$end; age=$age; upd_ms=$updMs
+                })
+            } catch {}
+        }
+    } catch {}
+    return $out.ToArray()
+}
 
 $cache = @{}
 
@@ -2567,19 +2644,27 @@ function Find-BrowserNodes([long]$h) {
         try {
             $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
             $cur = $slider
+            $fallbackP = $null
             for ($step = 0; $step -lt 4; $step++) {
                 $par = $walker.GetParent($cur)
                 if (-not $par) { break }
+                $pn = [string]$par.Current.Name
                 $pr = $par.Current.BoundingRectangle
                 if (-not $pr.IsEmpty -and $pr.Width -gt 200 -and $pr.Height -gt 120) {
-                    $hasBtn = $par.FindFirst($T_DESC, $C_BTN)
-                    if ($hasBtn) { $player = $par; break }
+                    if ($pn -match 'YouTube Video Player|YouTube 视频播放器|Video Player|视频播放器|哔哩哔哩播放器|bpx-player') {
+                        $player = $par; break
+                    }
+                    if (-not $fallbackP) {
+                        $hasBtn = $par.FindFirst($T_DESC, $C_BTN)
+                        if ($hasBtn) { $fallbackP = $par }
+                    }
                 }
                 $cur = $par
             }
+            if (-not $player) { $player = $fallbackP }
         } catch {}
     }
-    return @{ Win=$win; Addr=$addr; Doc=$doc; Slider=$slider; Player=$player; Tick=0; LastUrl='' }
+    return @{ Win=$win; Addr=$addr; Doc=$doc; Slider=$slider; Player=$player; PlayBtn=$null; Tick=0; LastUrl='' }
 }
 
 function Parse-ClockToken([string]$tok) {
@@ -2643,7 +2728,15 @@ while ($true) {
     try {
         $parts = $line.Split('|')
         $h = [long]$parts[0]
-        $force = ($parts.Count -gt 1 -and $parts[1] -eq '1')
+        $mode = if ($parts.Count -gt 1) { $parts[1] } else { '0' }
+        if ($mode -eq '2') {
+            $smtcFast = @(Get-SmtcSessions $false)
+            $objFast = [ordered]@{ smtc_only=$true; smtc_sessions=$smtcFast }
+            [Console]::Out.WriteLine(($objFast | ConvertTo-Json -Compress -Depth 4))
+            [Console]::Out.Flush()
+            continue
+        }
+        $force = ($mode -eq '1')
         $ent = $cache[$h]
         if ($force -or (-not $ent) -or ($ent.Tick -ge 1800)) {
             $ent = Find-BrowserNodes $h
@@ -2681,6 +2774,7 @@ while ($true) {
         $url = if ($normAddr) { $normAddr } elseif ($docUrl) { $docUrl } elseif ($addrUrl) { 'https://' + $addrUrl } else { '' }
 
         $sec = $null
+        $dur = $null
         if ($ent.Player -and ($url -match 'bilibili\.com|b23\.tv')) {
             $sec = Get-PlayerClockSec $ent.Player
         }
@@ -2699,16 +2793,26 @@ while ($true) {
                     } elseif ($curPart -match '(\d{1,2}:\d{2}(?::\d{2})?)') {
                         $sec = Parse-ClockToken $matches[1]
                     }
+                    if ($sv -match '(?:\bof\b|共)\s*(.+)$') {
+                        $durPart = $matches[1]
+                        $dh = 0; $dm = 0; $ds = 0; $dmMatched = $false
+                        if ($durPart -match '(\d+)\s*(?:Hours?|小时|时)') { $dh = [int]$matches[1]; $dmMatched = $true }
+                        if ($durPart -match '(\d+)\s*(?:Minutes?|分钟|分)') { $dm = [int]$matches[1]; $dmMatched = $true }
+                        if ($durPart -match '(\d+)\s*(?:Seconds?|秒)') { $ds = [int]$matches[1]; $dmMatched = $true }
+                        if ($dmMatched) { $dur = [double]($dh * 3600 + $dm * 60 + $ds) }
+                        elseif ($durPart -match '(\d{1,2}:\d{2}(?::\d{2})?)') { $dur = Parse-ClockToken $matches[1] }
+                    }
                 }
             } catch {}
-            if ($null -eq $sec -and ($sv -notmatch '%')) {
+            if (($null -eq $sec -or $null -eq $dur) -and ($sv -notmatch '%')) {
                 try {
                     $curRv = $ent.Slider.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current
                     $rv = [double]$curRv.Value
                     $rmax = [double]$curRv.Maximum
                     $isBiliUrl = ($url -match 'bilibili\.com|b23\.tv')
-                    if (-not [double]::IsNaN($rv) -and -not [double]::IsInfinity($rv) -and $rmax -ge 15 -and -not ($isBiliUrl -and $rmax -eq 100)) {
-                        $sec = $rv
+                    if (-not [double]::IsNaN($rmax) -and -not [double]::IsInfinity($rmax) -and $rmax -ge 15 -and -not ($isBiliUrl -and $rmax -eq 100)) {
+                        if ($null -eq $dur) { $dur = $rmax }
+                        if ($null -eq $sec -and -not [double]::IsNaN($rv) -and -not [double]::IsInfinity($rv)) { $sec = $rv }
                     }
                 } catch { $ent.Slider = $null }
             }
@@ -2721,24 +2825,39 @@ while ($true) {
         }
 
         $isPaused = $false
-        if ($ent.Player) {
+        $btnOk = $false
+        if ($ent.PlayBtn) {
+            try {
+                $bnCached = [string]$ent.PlayBtn.Current.Name
+                if ($bnCached -match $RE_PLAY_BTN) { $isPaused = $true; $btnOk = $true }
+                elseif ($bnCached -match $RE_PAUSE_BTN) { $isPaused = $false; $btnOk = $true }
+                else { $ent.PlayBtn = $null }
+            } catch { $ent.PlayBtn = $null }
+        }
+        if (-not $btnOk -and $ent.Player) {
             try {
                 $btns = $ent.Player.FindAll($T_DESC, $C_BTN)
                 foreach ($b in $btns) {
                     $bn = [string]$b.Current.Name
-                    if ($bn -match '^(?:Play|播放|继续播放)(?:\s*\([kK]\))?$') {
+                    if ($bn -match $RE_PLAY_BTN) {
                         $isPaused = $true
+                        $ent.PlayBtn = $b
+                        break
+                    } elseif ($bn -match $RE_PAUSE_BTN) {
+                        $isPaused = $false
+                        $ent.PlayBtn = $b
                         break
                     }
                 }
             } catch {}
         }
 
+        $smtcList = @(Get-SmtcSessions $force)
         $pRect = Safe-Rect $ent.Player
         $dRect = Safe-Rect $ent.Doc
         $wRect = Safe-Rect $ent.Win
-        $obj = [ordered]@{ url=$url; sec=$sec; paused=$isPaused; player_rect=$pRect; doc_rect=$dRect; win_rect=$wRect }
-        [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
+        $obj = [ordered]@{ url=$url; sec=$sec; dur=$dur; paused=$isPaused; player_rect=$pRect; doc_rect=$dRect; win_rect=$wRect; smtc_sessions=$smtcList }
+        [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 4))
         [Console]::Out.Flush()
     } catch {
         [Console]::Out.WriteLine('{}')
@@ -2859,14 +2978,32 @@ class _BrowserUIAProbe:
                 self._proc = None
                 return None, None, False
 
-    def query(self, hwnd: int, force_refresh: bool = False, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    def query(
+        self,
+        hwnd: int,
+        force_refresh: bool = False,
+        timeout: Optional[float] = None,
+        smtc_only: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         if not hwnd:
             return None
         with self._lock:
-            proc, out_q, spawned = self._ensure_proc()
+            if smtc_only:
+                with self._proc_lock:
+                    if self._closed or self._proc is None or self._proc.poll() is not None:
+                        return None
+                    proc, out_q, spawned = self._proc, self._out_queue, False
+            else:
+                proc, out_q, spawned = self._ensure_proc()
             if proc is None or out_q is None or proc.stdin is None or proc.stdout is None:
                 return None
-            eff_timeout = float(timeout) if timeout is not None else (3.5 if (spawned or force_refresh) else 2.0)
+            if timeout is not None:
+                eff_timeout = float(timeout)
+            elif smtc_only:
+                eff_timeout = 0.5
+            else:
+                eff_timeout = 3.5 if (spawned or force_refresh) else 2.0
+            mode_str = "2" if smtc_only else ("1" if force_refresh else "0")
             try:
                 # 清空旧积压行，确保返回本次查询的对应结果
                 while True:
@@ -2874,7 +3011,7 @@ class _BrowserUIAProbe:
                         out_q.get_nowait()
                     except queue.Empty:
                         break
-                proc.stdin.write(f"{int(hwnd)}|{1 if force_refresh else 0}\n")
+                proc.stdin.write(f"{int(hwnd)}|{mode_str}\n")
                 proc.stdin.flush()
                 try:
                     line = out_q.get(timeout=eff_timeout)
@@ -2887,6 +3024,8 @@ class _BrowserUIAProbe:
                 data = json.loads(line.strip())
                 if not isinstance(data, dict):
                     return None
+                if data.get("smtc_only"):
+                    return data
                 url = str(data.get("url") or "")
                 yt_vid = YouTubeTranscriptLoader.extract_video_id(url)
                 if yt_vid:
@@ -2995,7 +3134,10 @@ class LiveSubtitleEngine(QObject):
         self._last_player_phys_rect: Optional[Tuple[int, int, int, int]] = None
         self._last_seen_win_title: str = ""
         self._last_uia_query_ts: float = 0.0
+        self._last_full_uia_query_ts: float = 0.0
+        self._last_smtc_query_ts: float = 0.0
         self._last_uia_raw_sec: Optional[float] = None
+        self._last_uia_dur: Optional[float] = None
         self._last_uia_change_ts: float = 0.0
         self._last_uia_sec_seen_ts: float = 0.0
         self._uia_prev_poll_ts: float = 0.0
@@ -3006,6 +3148,13 @@ class LiveSubtitleEngine(QObject):
         self._uia_back_cand: Tuple[float, int] = (-1.0, 0)
         self._resync_on_next_uia_step: bool = False
         self._latest_uia_sec: Optional[float] = None
+        self._smtc_active: bool = False
+        self._smtc_last_seen_ts: float = 0.0
+        self._smtc_last_status: str = ""
+        self._smtc_last_rate: Optional[float] = None
+        self._smtc_last_upd_ms: Optional[int] = None
+        self._smtc_last_pos_raw: Optional[float] = None
+        self._smtc_ignore_extrap_for_upd_ms: Optional[int] = None
         self._ocr_back_cand: Tuple[int, int] = (-1, 0)
         self._last_bilibili_login_hint_vid: str = ""
         self._last_status_notice_vid: str = ""
@@ -3023,6 +3172,8 @@ class LiveSubtitleEngine(QObject):
         self._ocr_worker_thread: Optional[threading.Thread] = None
         self._ocr_loop_reuse_count: int = 0
 
+        self._poll_interval_ocr_ms: int = int(poll_interval_ms)
+        self._poll_interval_fast_ms: int = 45
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(poll_interval_ms)
         self._poll_timer.timeout.connect(self._on_poll_tick)
@@ -3144,6 +3295,16 @@ class LiveSubtitleEngine(QObject):
             self._paused = paused
             self._last_clock_tick_ts = time.perf_counter()
 
+    def _reset_smtc_state_locked(self):
+        self._smtc_active = False
+        self._smtc_last_seen_ts = 0.0
+        self._smtc_last_status = ""
+        self._smtc_last_rate = None
+        self._smtc_last_upd_ms = None
+        self._smtc_last_pos_raw = None
+        self._smtc_ignore_extrap_for_upd_ms = None
+        self._last_uia_dur = None
+
     def clear_history(self):
         with self._state_lock:
             self._session_id += 1
@@ -3163,6 +3324,8 @@ class LiveSubtitleEngine(QObject):
             self._auto_resolving_title = False
             self._ocr_forced = self._custom_region_phys is not None
             self._loading_video_id = ""
+            self._last_full_uia_query_ts = 0.0
+            self._last_smtc_query_ts = 0.0
             self._last_uia_raw_sec = None
             self._last_uia_change_ts = 0.0
             self._last_uia_sec_seen_ts = 0.0
@@ -3173,6 +3336,7 @@ class LiveSubtitleEngine(QObject):
             self._uia_step_dts.clear()
             self._uia_back_cand = (-1.0, 0)
             self._latest_uia_sec = None
+            self._reset_smtc_state_locked()
             self._ocr_back_cand = (-1, 0)
             self._last_native_box = None
             self._last_native_phys_box = None
@@ -3330,6 +3494,7 @@ class LiveSubtitleEngine(QObject):
         self._playback_rate = 1.0
         self._playback_playing = False
         self._resync_on_next_uia_step = False
+        self._reset_smtc_state_locked()
         self._last_native_box = None
         self._last_native_phys_box = None
         self._last_ocr_had_text = False
@@ -3366,6 +3531,8 @@ class LiveSubtitleEngine(QObject):
             self._last_uia_raw_sec = None
             self._last_uia_change_ts = 0.0
             self._last_uia_sec_seen_ts = 0.0
+            self._last_full_uia_query_ts = 0.0
+            self._last_smtc_query_ts = 0.0
             self._uia_prev_poll_ts = 0.0
             self._uia_rate_anchor_sec = None
             self._uia_rate_anchor_ts = 0.0
@@ -3373,6 +3540,7 @@ class LiveSubtitleEngine(QObject):
             self._uia_step_dts.clear()
             self._uia_back_cand = (-1.0, 0)
             self._resync_on_next_uia_step = False
+            self._reset_smtc_state_locked()
             self._ocr_back_cand = (-1, 0)
             self._playback_rate = 1.0
             sid = self._session_id
@@ -3422,6 +3590,7 @@ class LiveSubtitleEngine(QObject):
                     self._uia_step_dts.clear()
                     self._uia_back_cand = (-1.0, 0)
                     self._resync_on_next_uia_step = False
+                    self._reset_smtc_state_locked()
                     self._ocr_back_cand = (-1, 0)
                     self._playback_playing = True
                     self._last_clock_tick_ts = time.perf_counter()
@@ -3544,6 +3713,7 @@ class LiveSubtitleEngine(QObject):
                     self._uia_step_dts.clear()
                     self._uia_back_cand = (-1.0, 0)
                     self._resync_on_next_uia_step = False
+                    self._reset_smtc_state_locked()
                     self._ocr_back_cand = (-1, 0)
                     self._playback_playing = True
                     self._last_clock_tick_ts = time.perf_counter()
@@ -3569,6 +3739,324 @@ class LiveSubtitleEngine(QObject):
                         self._auto_resolving_title = False
 
         threading.Thread(target=_auto_worker, daemon=True).start()
+
+    @staticmethod
+    def _normalize_media_title(title: str) -> str:
+        raw = (title or "").replace("\u200b", "").replace("\ufeff", "").lower().strip()
+        raw = re.sub(r"^\(\d+\)\s*", "", raw)
+        raw = re.sub(r"[^\w\u4e00-\u9fff]+", " ", raw)
+        return re.sub(r"\s+", " ", raw).strip()
+
+    @staticmethod
+    def _snap_playback_rate(meas_rate: float) -> Optional[float]:
+        if abs(meas_rate - 1.0) <= 0.05:
+            return 1.0
+        for std in (0.25, 0.5, 0.75, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0):
+            tol = 0.03 if std == 0.25 else 0.05
+            if abs(meas_rate - std) <= tol:
+                return std
+        return None
+
+    def _select_matching_smtc_session(
+        self,
+        sessions: Any,
+        target_hwnd: int,
+        win_title: str,
+        uia_dur: Optional[float] = None,
+        uia_sec: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """从 Windows SMTC 会话列表中严格匹配当前目标浏览器与活跃视频（防后台标签页/音乐软件串状态）。"""
+        if not sessions:
+            return None
+        if isinstance(sessions, dict):
+            sessions = [sessions]
+        if not isinstance(sessions, list):
+            return None
+
+        exe_stem = ""
+        if target_hwnd:
+            pid = wintypes.DWORD()
+            try:
+                _user32.GetWindowThreadProcessId(target_hwnd, ctypes.byref(pid))
+                exe_name = _get_process_exe_name(int(pid.value))
+                exe_stem = os.path.splitext(exe_name)[0].lower()
+            except Exception:
+                exe_stem = ""
+
+        expected_titles: List[str] = []
+        for cand in (
+            YouTubeTranscriptLoader.extract_youtube_title_from_window(win_title),
+            BilibiliTranscriptLoader.extract_bilibili_title_from_window(win_title),
+            self._transcript_title,
+        ):
+            norm_c = self._normalize_media_title(cand)
+            if norm_c and norm_c not in expected_titles:
+                expected_titles.append(norm_c)
+
+        best_sess: Optional[Dict[str, Any]] = None
+        best_score = -1
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            app = str(s.get("app") or "").lower()
+            if exe_stem:
+                if exe_stem == "firefox":
+                    app_ok = ("firefox" in app) or ("mozilla" in app) or ("308046b0af4a39cb" in app)
+                else:
+                    app_ok = (exe_stem in app)
+                if not app_ok:
+                    continue
+
+            s_title = self._normalize_media_title(str(s.get("title") or ""))
+            s_end = 0.0
+            try:
+                s_end = float(s.get("end") or 0.0)
+            except Exception:
+                s_end = 0.0
+
+            score = 0
+            title_matched = False
+            if expected_titles and s_title:
+                s_toks = set(s_title.split())
+                for exp in expected_titles:
+                    if s_title == exp:
+                        score = max(score, 100)
+                        title_matched = True
+                        break
+                    short_len = min(len(s_title), len(exp))
+                    if short_len >= 6 and (exp in s_title or s_title in exp):
+                        score = max(score, 75)
+                        title_matched = True
+                        continue
+                    exp_toks = set(exp.split())
+                    if len(exp_toks) >= 2 and len(s_toks) >= 2:
+                        jacc = len(exp_toks & s_toks) / max(1, len(exp_toks | s_toks))
+                        if jacc >= 0.65:
+                            score = max(score, 55)
+                            title_matched = True
+                if not title_matched:
+                    continue
+
+            dur_matched = False
+            if uia_dur is not None and uia_dur >= 10.0 and s_end >= 10.0:
+                diff_d = abs(s_end - float(uia_dur))
+                if diff_d <= 4.0:
+                    score += 35
+                    dur_matched = True
+                elif diff_d > 15.0:
+                    score -= 60
+
+            if not title_matched:
+                if expected_titles and s_title:
+                    continue
+                if len(sessions) == 1 and (dur_matched or (uia_sec is not None and s.get("pos") is not None)):
+                    score += 40
+                else:
+                    continue
+
+            if score >= 40 and score > best_score:
+                best_score = score
+                best_sess = s
+
+        return best_sess
+
+    def _sync_clock_from_smtc(
+        self,
+        smtc: Dict[str, Any],
+        session_id: int,
+        uia_sec: Optional[float] = None,
+        query_dur: float = 0.0,
+    ) -> bool:
+        """
+        基于 Windows SMTC 的亚毫秒级播放状态/倍速/时间轴同步：
+        - 暂停 (Paused/Stopped) 立即零延迟定格至精确暂停帧，彻底消除控制栏隐藏与轮询滞后导致的超前漂移；
+        - 播放 (Playing) 直接采用真实 PlaybackRate（含 1.1x、0.25x、2.5x 等非标/极速倍速）与锚点外推，
+          同时规避 Chromium 暂停上报 rate=0 与变速未刷新 LastUpdatedTime 的异常边界。
+        """
+        status = str(smtc.get("status") or "").strip().lower()
+        if not status:
+            return False
+
+        now_mono = time.monotonic()
+        self._smtc_active = True
+        self._smtc_last_seen_ts = now_mono
+        self._last_uia_sec_seen_ts = now_mono
+
+        raw_pos = smtc.get("pos")
+        pos_val: Optional[float] = None
+        if raw_pos is not None:
+            try:
+                p = float(raw_pos)
+                if p >= 0.0 and p < 86400.0 * 4:
+                    pos_val = p
+            except Exception:
+                pos_val = None
+
+        raw_rate = smtc.get("rate")
+        rate_val: Optional[float] = None
+        if raw_rate is not None:
+            try:
+                r = float(raw_rate)
+                if 0.0 <= r <= 4.5:
+                    rate_val = r
+            except Exception:
+                rate_val = None
+
+        end_val = 0.0
+        try:
+            end_val = max(0.0, float(smtc.get("end") or 0.0))
+        except Exception:
+            end_val = 0.0
+
+        age_val = -1.0
+        try:
+            age_val = float(smtc.get("age")) if smtc.get("age") is not None else -1.0
+        except Exception:
+            age_val = -1.0
+
+        upd_ms: Optional[int] = None
+        if smtc.get("upd_ms") is not None:
+            try:
+                upd_ms = int(smtc.get("upd_ms"))
+            except Exception:
+                upd_ms = None
+
+        was_playing = self._playback_playing
+        prev_idx = self._transcript_index
+        prev_sec = self._playback_sec
+        prev_rate = self._playback_rate
+        changed = False
+
+        if status in ("paused", "stopped", "closed"):
+            self._playback_playing = False
+            self._resync_on_next_uia_step = True
+            self._uia_rate_anchor_sec = None
+            self._uia_rate_anchor_ts = 0.0
+            self._uia_last_step_ts = 0.0
+            self._uia_step_dts.clear()
+            self._smtc_ignore_extrap_for_upd_ms = None
+            self._last_clock_tick_ts = time.perf_counter()
+
+            # 严禁将 Chromium 在 Paused 状态上报的 PlaybackRate=0 写入 _playback_rate
+            if status == "paused" and pos_val is not None:
+                clamped_p = min(end_val, pos_val) if end_val > 0.0 else pos_val
+                corrupted = (
+                    clamped_p <= 0.01
+                    and uia_sec is not None
+                    and float(uia_sec) > 5.0
+                    and self._playback_sec > 5.0
+                )
+                if not corrupted:
+                    self._playback_sec = max(0.0, clamped_p + self._manual_time_offset)
+                    new_idx = YouTubeTranscriptLoader.find_segment_index_at_time(
+                        self._transcript_segments, self._playback_sec
+                    )
+                    if new_idx != self._transcript_index:
+                        self._transcript_index = new_idx
+                        self._ocr_back_cand = (-1, 0)
+                        if new_idx >= 0:
+                            self._ensure_transcript_window_translated(
+                                new_idx, session_id, radius_before=2, radius_after=15
+                            )
+                        changed = True
+            if was_playing != self._playback_playing or int(prev_sec) != int(self._playback_sec):
+                changed = True
+            self._smtc_last_status = status
+            if pos_val is not None:
+                self._smtc_last_pos_raw = pos_val
+            if upd_ms is not None:
+                self._smtc_last_upd_ms = upd_ms
+            return changed
+
+        if status == "playing":
+            if rate_val is not None and rate_val == 0.0:
+                # 缓冲/切帧瞬态 rate=0：原地暂停推进但保留历史真实倍速
+                self._playback_playing = False
+                self._last_clock_tick_ts = time.perf_counter()
+                self._smtc_last_status = status
+                return was_playing != self._playback_playing
+
+            rate_changed = False
+            if rate_val is not None and 0.20 <= rate_val <= 4.5:
+                if self._smtc_last_rate is not None and abs(rate_val - self._smtc_last_rate) >= 0.02:
+                    rate_changed = True
+                if abs(rate_val - self._playback_rate) >= 0.01:
+                    self._playback_rate = rate_val
+                    self._uia_rate_anchor_sec = None
+                    self._uia_rate_anchor_ts = 0.0
+                    self._uia_last_step_ts = 0.0
+                    self._uia_step_dts.clear()
+                self._smtc_last_rate = rate_val
+
+            pos_changed = (
+                pos_val is not None
+                and self._smtc_last_pos_raw is not None
+                and abs(pos_val - self._smtc_last_pos_raw) > 0.05
+            )
+            upd_changed = (
+                upd_ms is not None
+                and self._smtc_last_upd_ms is not None
+                and upd_ms != self._smtc_last_upd_ms
+            )
+            if upd_changed or pos_changed:
+                self._smtc_ignore_extrap_for_upd_ms = None
+
+            stale_anchor_rate_change = (
+                rate_changed
+                and self._smtc_last_upd_ms is not None
+                and upd_ms is not None
+                and upd_ms == self._smtc_last_upd_ms
+                and age_val > 0.5
+            )
+            if stale_anchor_rate_change:
+                self._smtc_ignore_extrap_for_upd_ms = upd_ms
+
+            ignore_extrap = (
+                self._smtc_ignore_extrap_for_upd_ms is not None
+                and upd_ms is not None
+                and upd_ms == self._smtc_ignore_extrap_for_upd_ms
+            )
+
+            eff_rate = self._playback_rate if (rate_val is None or rate_val <= 0.0) else rate_val
+            if (not ignore_extrap) and pos_val is not None and -1.0 <= age_val < 36000.0:
+                eff_age = max(0.0, age_val) + min(0.15, max(0.0, float(query_dur)) * 0.5)
+                extrap = pos_val + eff_age * eff_rate
+                if end_val > 0.0:
+                    extrap = min(end_val, extrap)
+                target_sec = max(0.0, extrap + self._manual_time_offset)
+                err = target_sec - self._playback_sec
+                if (not was_playing) or upd_changed or pos_changed or abs(err) >= 0.06:
+                    self._playback_sec = target_sec
+
+            self._playback_playing = True
+            self._ocr_back_cand = (-1, 0)
+            self._last_clock_tick_ts = time.perf_counter()
+
+            new_idx = YouTubeTranscriptLoader.find_segment_index_at_time(
+                self._transcript_segments, self._playback_sec
+            )
+            if new_idx != self._transcript_index:
+                self._transcript_index = new_idx
+                if new_idx >= 0:
+                    self._ensure_transcript_window_translated(
+                        new_idx, session_id, radius_before=2, radius_after=15
+                    )
+                changed = True
+            elif (
+                was_playing != self._playback_playing
+                or abs(prev_rate - self._playback_rate) >= 0.02
+                or int(prev_sec) != int(self._playback_sec)
+            ):
+                changed = True
+
+            self._smtc_last_status = status
+            if pos_val is not None:
+                self._smtc_last_pos_raw = pos_val
+            if upd_ms is not None:
+                self._smtc_last_upd_ms = upd_ms
+            return changed
+
+        return False
 
     def _min_keep_sec_for_cur_idx(self) -> Optional[float]:
         """返回维持当前已进入句不被 find_segment_index_at_time(+0.28s) 误判回退的最小安全播放秒数。"""
@@ -3628,7 +4116,8 @@ class LiveSubtitleEngine(QObject):
             else:
                 step_dt = (now - self._uia_last_step_ts) if self._uia_last_step_ts > 0.0 else 0.0
                 self._uia_last_step_ts = now
-                if self._uia_rate_anchor_sec is None or step_dt > 2.45 or step_dt <= 0.0:
+                max_step_dt = 4.8 if duia <= 1.25 else 2.45
+                if self._uia_rate_anchor_sec is None or step_dt > max_step_dt or step_dt <= 0.0:
                     self._uia_rate_anchor_sec = uia_sec
                     self._uia_rate_anchor_ts = now
                     self._uia_step_dts.clear()
@@ -3636,32 +4125,41 @@ class LiveSubtitleEngine(QObject):
                     self._uia_step_dts.append(step_dt / max(0.5, duia))
                     if len(self._uia_step_dts) > 12:
                         self._uia_step_dts = self._uia_step_dts[-12:]
-                    dt_anchor = now - self._uia_rate_anchor_ts
-                    d_anchor = uia_sec - self._uia_rate_anchor_sec
-                    if dt_anchor >= 5.0 and 3.0 <= d_anchor <= 24.0 and len(self._uia_step_dts) >= 4:
-                        min_sdt = min(self._uia_step_dts)
-                        max_sdt = max(self._uia_step_dts)
-                        if max_sdt > min_sdt * 1.38 + 0.25:
-                            # 窗口内存在明显暂停/卡顿抖动，重置锚点避免把 1.0x 误算为慢速
-                            self._uia_rate_anchor_sec = uia_sec
-                            self._uia_rate_anchor_ts = now
-                            self._uia_step_dts.clear()
-                        else:
-                            meas_rate = d_anchor / dt_anchor
-                            if 0.4 <= meas_rate <= 3.2:
-                                snapped = None
-                                if abs(meas_rate - 1.0) <= 0.12:
-                                    snapped = 1.0
-                                else:
-                                    for std in (0.5, 0.75, 1.25, 1.5, 1.75, 2.0):
-                                        if abs(meas_rate - std) <= 0.08:
-                                            snapped = std
-                                            break
-                                blended = snapped if snapped is not None else (0.50 * self._playback_rate + 0.50 * meas_rate)
-                                self._playback_rate = max(0.45, min(3.0, blended))
+                    switched_fast = False
+                    if len(self._uia_step_dts) >= 2:
+                        s1, s2 = self._uia_step_dts[-2], self._uia_step_dts[-1]
+                        if max(s1, s2) <= min(s1, s2) * 1.25 + 0.08:
+                            cand_rate = 1.0 / max(0.05, (s1 + s2) * 0.5)
+                            if (
+                                0.22 <= cand_rate <= 3.5
+                                and abs(cand_rate - self._playback_rate) / max(0.25, self._playback_rate) >= 0.18
+                            ):
+                                snapped = self._snap_playback_rate(cand_rate)
+                                self._playback_rate = max(0.25, min(3.5, snapped if snapped is not None else cand_rate))
                                 self._uia_rate_anchor_sec = uia_sec
                                 self._uia_rate_anchor_ts = now
                                 self._uia_step_dts.clear()
+                                switched_fast = True
+                    if not switched_fast:
+                        dt_anchor = now - self._uia_rate_anchor_ts
+                        d_anchor = uia_sec - self._uia_rate_anchor_sec
+                        if dt_anchor >= 2.8 and 2.5 <= d_anchor <= 24.0 and len(self._uia_step_dts) >= 3:
+                            min_sdt = min(self._uia_step_dts)
+                            max_sdt = max(self._uia_step_dts)
+                            if max_sdt > min_sdt * 1.35 + 0.22:
+                                # 窗口内存在明显暂停/卡顿抖动，重置锚点避免把 1.0x 误算为慢速
+                                self._uia_rate_anchor_sec = uia_sec
+                                self._uia_rate_anchor_ts = now
+                                self._uia_step_dts.clear()
+                            else:
+                                meas_rate = d_anchor / dt_anchor
+                                if 0.22 <= meas_rate <= 3.5:
+                                    snapped = self._snap_playback_rate(meas_rate)
+                                    blended = snapped if snapped is not None else (0.35 * self._playback_rate + 0.65 * meas_rate)
+                                    self._playback_rate = max(0.25, min(3.5, blended))
+                                    self._uia_rate_anchor_sec = uia_sec
+                                    self._uia_rate_anchor_ts = now
+                                    self._uia_step_dts.clear()
 
             is_int_clock = abs(uia_sec - round(uia_sec)) < 0.05
             q_lag = min(0.35, max(0.0, float(query_dur)) * 0.5) if query_dur > 0.05 else 0.0
@@ -4113,7 +4611,14 @@ class LiveSubtitleEngine(QObject):
         # 若上一帧字幕已经消失并停留在无字幕静态画面超过 2.0 秒，主动触发归档清屏
         now = time.time()
         should_commit_empty = False
+        want_fast_poll = False
         with self._state_lock:
+            want_fast_poll = bool(
+                self._mode == "transcript"
+                and self._transcript_segments
+                and not self._ocr_forced
+                and self._custom_region_phys is None
+            )
             if (
                 self._mode == "ocr"
                 and not self._last_ocr_had_text
@@ -4128,6 +4633,9 @@ class LiveSubtitleEngine(QObject):
                         self._ensure_entry_translated(entry, sid)
                     should_commit_empty = True
                     self._empty_since_ts = 0.0
+        want_ms = self._poll_interval_fast_ms if want_fast_poll else self._poll_interval_ocr_ms
+        if self._poll_timer.interval() != want_ms:
+            self._poll_timer.setInterval(want_ms)
         if should_commit_empty:
             self._emit_snapshot()
 
@@ -4168,7 +4676,8 @@ class LiveSubtitleEngine(QObject):
                     return
 
             now = time.time()
-            # 1. 后台读取浏览器 Windows UIA 状态（精确 URL / 播放器时间秒数 / 播放器矩形，零主线程阻塞）
+            now_mono = time.monotonic()
+            # 1. 后台读取浏览器 Windows UIA 状态（精确 URL / 播放器时间秒数 / 播放器矩形）与 SMTC 极速同步（暂停/倍速/毫秒位置）
             uia_res = None
             with self._state_lock:
                 if not self._running or self._paused or session_id != self._session_id:
@@ -4177,18 +4686,64 @@ class LiveSubtitleEngine(QObject):
                 if force_uia:
                     self._force_uia_refresh = False
                 has_custom_box = (self._custom_region_phys is not None)
+                in_locked_transcript = bool(
+                    self._mode == "transcript"
+                    and self._transcript_segments
+                    and self._current_video_id
+                    and not self._ocr_forced
+                    and not has_custom_box
+                )
+                smtc_fresh = (self._smtc_active and (now_mono - self._smtc_last_seen_ts) < 1.2)
+                last_full_ts = self._last_full_uia_query_ts
+                last_smtc_ts = self._last_smtc_query_ts
             target_cls = _get_window_class(target_hwnd) if target_hwnd else ""
             uia_query_dur = 0.0
-            if (
-                target_hwnd
-                and (not has_custom_box)
-                and (target_cls in _CHROMIUM_VIDEO_CLASSES)
-                and (now - self._last_uia_query_ts >= 0.14 or title_changed or force_uia)
-            ):
-                self._last_uia_query_ts = now
-                _qt0 = time.monotonic()
-                uia_res = self._uia_probe.query(target_hwnd, force_refresh=(title_changed or force_uia))
-                uia_query_dur = max(0.0, time.monotonic() - _qt0)
+            if target_hwnd and (not has_custom_box) and (target_cls in _CHROMIUM_VIDEO_CLASSES):
+                full_interval = (0.25 if smtc_fresh else 0.085) if in_locked_transcript else 0.11
+                need_full_uia = (
+                    title_changed
+                    or force_uia
+                    or last_full_ts <= 0.0
+                    or (now_mono - last_full_ts) >= full_interval
+                )
+                if need_full_uia:
+                    self._last_uia_query_ts = now
+                    self._last_full_uia_query_ts = now_mono
+                    self._last_smtc_query_ts = now_mono
+                    _qt0 = time.monotonic()
+                    uia_res = self._uia_probe.query(target_hwnd, force_refresh=(title_changed or force_uia))
+                    uia_query_dur = max(0.0, time.monotonic() - _qt0)
+                elif in_locked_transcript and (now_mono - last_smtc_ts) >= 0.038:
+                    self._last_smtc_query_ts = now_mono
+                    _qt0 = time.monotonic()
+                    uia_res = self._uia_probe.query(target_hwnd, smtc_only=True)
+                    uia_query_dur = max(0.0, time.monotonic() - _qt0)
+
+            if uia_res and uia_res.get("smtc_only"):
+                need_emit_smtc = False
+                with self._state_lock:
+                    if not self._running or session_id != self._session_id:
+                        return
+                    if self._mode == "transcript" and self._transcript_segments and not self._ocr_forced:
+                        matched_smtc = self._select_matching_smtc_session(
+                            uia_res.get("smtc_sessions"),
+                            target_hwnd,
+                            win_title,
+                            uia_dur=self._last_uia_dur,
+                            uia_sec=self._last_uia_raw_sec,
+                        )
+                        if matched_smtc is not None:
+                            need_emit_smtc = self._sync_clock_from_smtc(
+                                matched_smtc,
+                                session_id,
+                                uia_sec=None,
+                                query_dur=uia_query_dur,
+                            )
+                        else:
+                            self._smtc_active = False
+                if need_emit_smtc:
+                    self._emit_snapshot()
+                return
 
             yt_title_from_win = YouTubeTranscriptLoader.extract_youtube_title_from_window(win_title)
             bili_title_from_win = BilibiliTranscriptLoader.extract_bilibili_title_from_window(win_title)
@@ -4202,6 +4757,7 @@ class LiveSubtitleEngine(QObject):
                 uia_raw_id = uia_res.get("raw_id", "") or uia_vid
                 uia_page = int(uia_res.get("page", 1) or 1)
                 uia_sec = uia_res.get("sec")
+                uia_dur_raw = uia_res.get("dur")
                 box_updated = False
                 with self._state_lock:
                     if not self._running or session_id != self._session_id:
@@ -4214,6 +4770,13 @@ class LiveSubtitleEngine(QObject):
                         doc_rect_uia=uia_res.get("doc_rect"),
                         platform=eff_platform,
                     )
+                    if uia_dur_raw is not None:
+                        try:
+                            dv = float(uia_dur_raw)
+                            if dv >= 5.0:
+                                self._last_uia_dur = dv
+                        except Exception:
+                            pass
                     if uia_sec is not None:
                         try:
                             self._latest_uia_sec = float(uia_sec)
@@ -4244,15 +4807,45 @@ class LiveSubtitleEngine(QObject):
                                 fallback_title=fallback_title,
                             )
                             return
-                        # 已锁定当前外挂字幕轨：仅用 UIA 进度锁相控制播放/暂停/跳转，严禁扫网页 OCR 杂音
+                        # 已锁定当前外挂字幕轨：优先用 SMTC 毫秒级状态/倍速同步，缺失时回退 UIA 进度锁相
                         need_emit_uia = box_updated
                         uia_paused = bool(uia_res.get("paused"))
                         with self._state_lock:
                             if not self._running or session_id != self._session_id:
                                 return
                             self._last_native_box = None
-                            if uia_sec is not None:
-                                if self._sync_clock_from_uia(float(uia_sec), session_id, uia_paused=uia_paused, query_dur=uia_query_dur):
+                            uia_sec_f = float(uia_sec) if uia_sec is not None else None
+                            matched_smtc = self._select_matching_smtc_session(
+                                uia_res.get("smtc_sessions"),
+                                target_hwnd,
+                                win_title,
+                                uia_dur=self._last_uia_dur,
+                                uia_sec=uia_sec_f,
+                            )
+                            if matched_smtc is not None:
+                                if uia_sec_f is not None:
+                                    self._last_uia_raw_sec = uia_sec_f
+                                    self._uia_prev_poll_ts = time.monotonic()
+                                if self._sync_clock_from_smtc(
+                                    matched_smtc,
+                                    session_id,
+                                    uia_sec=uia_sec_f,
+                                    query_dur=uia_query_dur,
+                                ):
+                                    need_emit_uia = True
+                            else:
+                                self._smtc_active = False
+                                if uia_sec_f is not None:
+                                    if self._sync_clock_from_uia(uia_sec_f, session_id, uia_paused=uia_paused, query_dur=uia_query_dur):
+                                        need_emit_uia = True
+                                elif uia_paused and self._playback_playing:
+                                    self._playback_playing = False
+                                    self._resync_on_next_uia_step = True
+                                    self._uia_rate_anchor_sec = None
+                                    self._uia_rate_anchor_ts = 0.0
+                                    self._uia_last_step_ts = 0.0
+                                    self._uia_step_dts.clear()
+                                    self._last_clock_tick_ts = time.perf_counter()
                                     need_emit_uia = True
                         if need_emit_uia:
                             self._emit_snapshot()
@@ -4904,6 +5497,7 @@ class LiveSubtitleEngine(QObject):
                     self._uia_step_dts.clear()
                     self._uia_back_cand = (-1.0, 0)
                     self._resync_on_next_uia_step = False
+                    self._reset_smtc_state_locked()
                     self._ocr_back_cand = (-1, 0)
                     self._playback_playing = True
                     self._last_clock_tick_ts = time.perf_counter()

@@ -421,5 +421,20 @@
 3. **PowerShell `-EncodedCommand` 严守 Windows 32,767 字符上限 (`WinError 206`)**：
    - 向 `powershell.exe` 传入常驻 UIA 探针脚本时，必须经 `_BrowserUIAProbe._build_encoded_command` 做 `zlib` raw-deflate（`wbits=-15`）+ `.NET DeflateStream` 解压封装（长度严格控制在 `< 24,000` 字符），严禁直接裸传未压缩 UTF-16LE Base64 突破 `CreateProcess` 长度限制。
 
+---
+
+## 30. 🎚️ Windows SMTC 毫秒级状态/倍速融合、暂停 `rate=0` 与 `stale anchor` 防护规约
+
+1. **禁止用暂停态 `PlaybackRate=0` 覆写播放倍速**：
+   - Chromium（Edge/Chrome）在 `PlaybackStatus=Paused` 时上报的 `PlaybackRate` 为 `0`；`_sync_clock_from_smtc` 仅允许在 `status == "playing"` 且 `0.20 <= rate <= 4.5` 时更新 `_playback_rate`，遇到 `Paused` 或瞬态 `rate=0` 必须保留历史真实倍速。
+2. **严格会话匹配与 `stale anchor` 防暴跳**：
+   - 读取 Windows SMTC 会话列表时，必须经 `_select_matching_smtc_session` 按目标浏览器进程名、规范化视频标题与时长联合匹配，严禁直接盲信 `GetCurrentSession()` 导致多标签页或音乐软件串状态；
+   - 若播放中 `PlaybackRate` 发生变化但 `LastUpdatedTime`（`upd_ms`）未推进且 `age > 0.5s`，必须置位 `_smtc_ignore_extrap_for_upd_ms` 阻止用新倍速对旧锚点外推产生暴跳，直至 `upd_ms` 或 `pos` 刷新。
+3. **快轮询通道解耦与 `smtc_only` 禁传陈旧 `uia_sec`**：
+   - 锁定外挂字幕轨后应启用 `mode=2`（`smtc_only`）`45ms` 快轮询通道（规避 `110ms`/`0.14s` 拍频盲区与全树按钮遍历），并缓存 `$ent.PlayBtn`、兼容 `YouTube Video Player in Fullscreen` 节点；
+   - 在 `smtc_only` 路径调用 `_sync_clock_from_smtc` 时必须传 `uia_sec=None`，严禁拿陈旧整数秒误判暂停拖拽跳转为损坏数据。
+4. **UIA 兜底倍速防吞非标倍速**：
+   - 当 SMTC 不可用回退 `_sync_clock_from_uia` 时，`1.0x` 吸附容差不得超过 `0.05`（防止把 `1.1x` 等非标倍速强行吸附回 `1.0x`），并需结合连续 2 步一致快变切换与暂停/单次卡顿重置保护；当 `uia_sec is None` 且 `uia_paused=True` 时也必须立即停表。
+
 
 

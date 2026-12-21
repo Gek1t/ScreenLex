@@ -1,5 +1,18 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.7 (2026-12-21)
+
+> **YouTube 暂停与倍速切换零延迟同步（Windows SMTC 融合 + 快轮询）**：彻底消除暂停后字幕继续推进、倍速切换需等待 7–11 秒以及 `1.1x`/`0.25x` 等倍速无法准确识别的延迟与失配问题，保持零新增第三方依赖。
+
+- **Windows SMTC 毫秒级状态/倍速探针与极速通道（[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)）**：
+  - 在常驻 PowerShell UIA 探针 `_UIA_PROBE_PS` 中集成 `GlobalSystemMediaTransportControlsSessionManager`，直读活跃媒体会话的 `PlaybackStatus`、`PlaybackRate`、`Position`、`EndTime` 与 `LastUpdatedTime`（继续经 `zlib` raw-deflate 压缩封装，命令行长度保持 `~18.3K` 字符，严格低于 Windows `32,767` 上限）；
+  - 新增 `mode=2`（`smtc_only`）极速轮询通道（实测平均 `~1.1 ms`），锁定外挂字幕轨后将 `_poll_timer` 切换至 `45ms` 快轮询，完整 UIA 校验周期调整为 `0.25s`（SMTC 不可用时降为 `0.085s`），消除旧版 `110ms` / `0.14s` 拍频造成的 `220ms–330ms+` 暂停感知盲区；
+  - 支持匹配全屏播放器节点（`YouTube Video Player in Fullscreen`），缓存 `$ent.PlayBtn` 并扩展中英文 `Play/Pause` 快捷提示正则，避免每轮全树遍历按钮。
+- **SMTC 状态融合、边界防护与 UIA 兜底倍速提速（[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)）**：
+  - 新增 `_select_matching_smtc_session` 按浏览器进程名、规范化标题及视频时长严格过滤会话，杜绝后台标签页或音乐软件串状态；
+  - 新增 `_sync_clock_from_smtc`：暂停时零等待冻结并回校准至精确 `Position`（保留当前 `_playback_rate`，防止 Chromium 暂停上报 `rate=0` 清零倍速，同时忽略损坏的 `pos=0.0`）；播放时直取真实倍速（含 `1.1x`、`0.25x`、`2.5x` 等），并拦截变速瞬间 `LastUpdatedTime` 未刷新导致的外推暴跳；
+  - 升级 UIA 兜底倍速估算：支持 `0.25x–3.5x`，将 `1.0x` 吸附容差收紧至 `0.05`（防止吞掉 `1.1x`），新增“连续 2 步一致即切换”快变机制并保留短暂停/单次卡顿隔离；补齐 `uia_sec is None and uia_paused` 立即停表分支。
+
 ## v2.4.6 (2026-12-18)
 
 > **跨网络环境直连高可用翻译与 YouTube 暂停零回退/探针稳定性修复**：彻底解决另一台电脑在无外网/代理或 IPv6 异常环境下持续误报离线的问题，同时消除在 YouTube 秒中后段点击暂停时字幕向整数地板倒退及 UIA 命令行超长静默失败的隐患。
