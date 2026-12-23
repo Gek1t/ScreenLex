@@ -134,6 +134,14 @@ def draw_vector_icon(
         painter.drawLine(QPointF(cx - 3.4, cy + 0.6), QPointF(cx + 3.4, cy + 0.6))
         painter.drawLine(QPointF(cx - 2.4, cy + 2.5), QPointF(cx + 2.4, cy + 2.5))
 
+    elif kind == "transcript":
+        # 独立双语滚动字幕台（锐利面板框 + 3 行错落字幕记录 + 右侧滚动条滑块，区别于设置/菜单图标）
+        painter.drawRect(QRectF(cx - 6.3, cy - 5.3, 12.6, 10.6))
+        painter.drawLine(QPointF(cx - 3.9, cy - 2.6), QPointF(cx + 1.8, cy - 2.6))
+        painter.drawLine(QPointF(cx - 3.9, cy + 0.0), QPointF(cx + 0.6, cy + 0.0))
+        painter.drawLine(QPointF(cx - 3.9, cy + 2.6), QPointF(cx + 2.1, cy + 2.6))
+        painter.drawLine(QPointF(cx + 4.3, cy - 3.1), QPointF(cx + 4.3, cy + 0.3))
+
     elif kind == "dock":
         # 3 条纯直平行线（对齐 Editorial 图二 ≡ 图标）
         for dy in (-3.5, 0.0, 3.5):

@@ -2485,7 +2485,7 @@ class BilingualSubtitleWindow(QWidget):
         self.hud_link_btn.hide()
 
         self.hud_expand_btn = VectorIconButton(
-            kind="dock",
+            kind="transcript",
             color="#D1D5DB",
             hover_color="#F9F8F6",
             hover_bg="rgba(249,248,246,18)",
@@ -2499,7 +2499,7 @@ class BilingualSubtitleWindow(QWidget):
         hud_top.addWidget(self.hud_expand_btn)
 
         self.hud_style_btn = VectorIconButton(
-            kind="style",
+            kind="sliders",
             color="#D1D5DB",
             hover_color="#F9F8F6",
             hover_bg="rgba(249,248,246,18)",
@@ -2508,7 +2508,7 @@ class BilingualSubtitleWindow(QWidget):
             label="",
             bg_color="",
         )
-        self.hud_style_btn.setToolTip("样式：调节字号、字重、透明度、语言、宽度与 B站扫码")
+        self.hud_style_btn.setToolTip("字幕设置：调节字号、字重、透明度、语言、宽度与 B站扫码")
         self.hud_style_btn.clicked.connect(self._open_style_popover)
         hud_top.addWidget(self.hud_style_btn)
 
