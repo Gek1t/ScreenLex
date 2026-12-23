@@ -1260,6 +1260,135 @@ CTX_LOADING_PLACEHOLDERS = frozenset({
 _TRANS_CACHE: "OrderedDict[str, str]" = OrderedDict()
 _TRANS_CACHE_LOCK = threading.Lock()
 _TRANS_CACHE_MAX = 512
+
+_YOUDAO_BATCH_MAX_CHARS = 420
+_YOUDAO_BATCH_MAX_LINES = 6
+_YOUDAO_GRACE_SINGLE_SEC = 0.45
+_YOUDAO_GRACE_BATCH_SEC = 0.65
+
+_DOMAIN_PREFIXES: Dict[str, str] = {
+    "cs_net": "In computer networking: ",
+    "cs": "In computer science: ",
+}
+_DOMAIN_PREFIX_STRIP_RE = re.compile(
+    r"^(?:在)?(?:计算机网络|网络协议|计算机科学|软件工程)(?:领域|技术)?(?:中|里)?\s*[：:,，]\s*"
+)
+_DOMAIN_WORD_RE = re.compile(r"[a-z][a-z0-9_+-]*")
+_CS_NET_STRONG_TERMS = frozenset({
+    "http", "https", "tcp", "udp", "dns", "tls", "ssl", "websocket", "dhcp", "nat", "bgp", "icmp",
+})
+_CS_NET_TERMS = _CS_NET_STRONG_TERMS | frozenset({
+    "socket", "sockets", "packet", "packets", "router", "routers", "subnet", "ethernet",
+    "stateless", "stateful", "handshake", "throughput", "bandwidth", "latency", "routing",
+    "congestion", "protocol", "protocols", "port", "cookie", "cookies", "proxy", "firewall", "cdn",
+})
+_CS_NET_PHRASES = (
+    "application layer", "transport layer", "network layer", "link layer", "ip address", "rest api",
+)
+_CS_TERMS = frozenset({
+    "algorithm", "algorithms", "compiler", "kernel", "syscall", "mutex", "semaphore",
+    "deadlock", "thread", "threads", "process", "processes", "stack", "heap", "pointer",
+    "pointers", "recursion", "recursive", "database", "sql", "query", "memory", "buffer",
+    "cache", "caching", "runtime", "bytecode", "complexity", "api", "json", "endpoint",
+    "server", "client", "request", "response", "concurrency", "async", "asynchronous",
+    "blocking", "non-blocking", "programming", "software", "code", "queue",
+})
+_CS_PHRASES = ("hash table", "binary tree", "linked list", "garbage collection", "big-o", "by reference")
+_LEGAL_POLITICS_TERMS = frozenset({
+    "refugee", "refugees", "citizenship", "passport", "asylum", "immigration",
+    "nationality", "border", "borders", "nation", "nations", "diplomat", "visa",
+})
+_DOMAIN_MISMATCH_RULES: Tuple[Tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], Optional[re.Pattern[str]]], ...] = (
+    (re.compile(r"\bstateless\b", re.I), re.compile(r"无国籍|无国界|没有国家|无主权"), re.compile(r"无状态"), None),
+    (re.compile(r"\bstateful\b", re.I), re.compile(r"有国籍|有国界|有主权"), re.compile(r"有状态"), None),
+    (re.compile(r"\bpackets?\b", re.I), re.compile(r"包裹|小包"), re.compile(r"数据包|分组"), None),
+    (re.compile(r"\bsockets?\b", re.I), re.compile(r"插槽|插座|眼窝|凹槽"), re.compile(r"套接字"), None),
+    (re.compile(r"\bstack\b", re.I), re.compile(r"堆(?![栈积])"), re.compile(r"堆栈|栈"), re.compile(r"\bheap\b", re.I)),
+    (re.compile(r"\bby\s+reference\b", re.I), re.compile(r"推荐|参考书|证明信"), re.compile(r"引用"), None),
+    (re.compile(r"\bflush\b.*\bbuffer\b|\bbuffer\b.*\bflush\b", re.I), re.compile(r"冲洗"), re.compile(r"清空|刷新|冲刷"), None),
+    (re.compile(r"\bthreads?\b", re.I), re.compile(r"线已经|棉线|缝线|丝线"), re.compile(r"线程"), None),
+)
+
+
+def _trans_cache_key(text: str, domain: str = "") -> str:
+    return f"__d:{domain}\x00{text}" if domain else text
+
+
+def detect_translation_domain(texts: List[str], title: str = "") -> str:
+    """根据视频标题与字幕样本轻量判定专业领域（当前识别计算机网络 cs_net / 计算机 cs），非技术视频返回 ''。"""
+    title_low = (title or "").lower()
+    joined_low = " ".join((t or "").lower() for t in (texts or [])[:60])
+    if not title_low and not joined_low:
+        return ""
+
+    title_toks = set(_DOMAIN_WORD_RE.findall(title_low))
+    body_toks = set(_DOMAIN_WORD_RE.findall(joined_low))
+    all_toks = title_toks | body_toks
+    all_text = f"{title_low} {joined_low}"
+
+    net_title_hits = len(title_toks & _CS_NET_TERMS) + sum(1 for p in _CS_NET_PHRASES if p in title_low)
+    net_body_hits = len(body_toks & _CS_NET_TERMS) + sum(1 for p in _CS_NET_PHRASES if p in joined_low)
+    net_strong_hits = len(all_toks & _CS_NET_STRONG_TERMS)
+    cs_all_hits = len(all_toks & _CS_TERMS) + sum(1 for p in _CS_PHRASES if p in all_text)
+    legal_hits = len(all_toks & _LEGAL_POLITICS_TERMS)
+
+    if legal_hits >= 2 and net_strong_hits == 0 and cs_all_hits < 3:
+        return ""
+    if (net_title_hits >= 1 and (net_body_hits >= 1 or net_strong_hits >= 1)) or net_body_hits >= 3:
+        return "cs_net"
+    if (net_strong_hits >= 1 and (net_body_hits + cs_all_hits) >= 2) or (net_body_hits + cs_all_hits) >= 3:
+        return "cs"
+    return ""
+
+
+def _matching_domain_rules(en_text: str, cn_text: str) -> List[Tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str], Optional[re.Pattern[str]]]]:
+    hits = []
+    for rule in _DOMAIN_MISMATCH_RULES:
+        en_re, cn_bad_re, cn_good_re, en_exclude_re = rule
+        if en_exclude_re is not None and en_exclude_re.search(en_text):
+            continue
+        if en_re.search(en_text) and cn_bad_re.search(cn_text) and not cn_good_re.search(cn_text):
+            hits.append(rule)
+    return hits
+
+
+def _maybe_refine_domain_translation(en_text: str, cn_text: str, domain: str) -> str:
+    """当专业领域视频中出现典型词义误译（如 HTTP 视频里 'stateless' -> '无国籍的'）时，携带单句领域锚点定向重译。"""
+    prefix = _DOMAIN_PREFIXES.get(domain)
+    if not prefix or not en_text or not cn_text:
+        return cn_text
+    hits = _matching_domain_rules(en_text, cn_text)
+    if not hits:
+        return cn_text
+    refined_raw = translate_text(prefix + en_text, domain="")
+    if not refined_raw:
+        return cn_text
+    stripped = _DOMAIN_PREFIX_STRIP_RE.sub("", refined_raw.strip(), count=1).strip()
+    if not stripped or stripped == refined_raw.strip():
+        return cn_text
+    if any(cn_bad_re.search(stripped) and not cn_good_re.search(stripped) for _, cn_bad_re, cn_good_re, _ in hits):
+        return cn_text
+    return stripped
+
+
+def _chunk_batch_items(items: List[Tuple[int, str, str]]) -> List[List[Tuple[int, str, str]]]:
+    """将待译字幕按有道安全上限切分（<=6 条且 <=420 字符），避免 ~600 字符静默截断迫使 Edge 垄断字幕。"""
+    chunks: List[List[Tuple[int, str, str]]] = []
+    cur: List[Tuple[int, str, str]] = []
+    cur_len = 0
+    for item in items:
+        item_len = len(item[2])
+        add_len = item_len if not cur else (item_len + 1)
+        if cur and (len(cur) >= _YOUDAO_BATCH_MAX_LINES or cur_len + add_len > _YOUDAO_BATCH_MAX_CHARS):
+            chunks.append(cur)
+            cur = [item]
+            cur_len = item_len
+        else:
+            cur.append(item)
+            cur_len += add_len
+    if cur:
+        chunks.append(cur)
+    return chunks
 _DEF_CACHE: "OrderedDict[str, List[Dict[str, str]]]" = OrderedDict()
 _PHONE_CACHE: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
 _DICT_CACHE_LOCK = threading.Lock()
@@ -1772,17 +1901,18 @@ def _cache_set(key: str, val: str) -> None:
         _TRANS_CACHE[key] = val
 
 
-def translate_text(text: str) -> str:
-    """高可用极速翻译引擎（国内 100% 直连无墙，Keep-Alive 长连接复用，秒级响应且零嵌套死锁）"""
+def translate_text(text: str, domain: str = "") -> str:
+    """高可用极速翻译引擎（国内有道优先 + Edge 容灾竞速，支持领域隔离缓存与多义词定向消歧）。"""
     clean = text.strip()
     if not clean:
         return ""
 
-    cached = _cache_get(clean)
+    cache_key = _trans_cache_key(clean, domain)
+    cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
-    # 国内多轨并发极速竞速引擎（有道 jsonapi_s + 有道 m.youdao 免登录直连 + 微软 Edge 直连 + 活代理并发轨道）
+    # 国内多轨并发极速竞速引擎（有道 jsonapi_s + 有道 m.youdao 免登录直连优先，微软 Edge 作为高速容灾兜底）
     def _fetch_youdao_jsonapi():
         data = urllib.parse.urlencode({"q": clean, "le": "en", "t": "1", "client": "web", "keyfrom": "webdict"}).encode("utf-8")
         try:
@@ -1848,7 +1978,8 @@ def translate_text(text: str) -> str:
             pass
         return ""
 
-    tasks = [_fetch_youdao_jsonapi, _fetch_youdao_mobile, _fetch_edge]
+    yd_tasks = [_fetch_youdao_jsonapi, _fetch_youdao_mobile]
+    edge_tasks = [_fetch_edge]
     live_proxies = None if _is_network_mocked() else _get_live_system_proxy()
     if live_proxies:
         def _fetch_edge_proxy():
@@ -1892,25 +2023,58 @@ def translate_text(text: str) -> str:
             except Exception:
                 pass
             return ""
-        tasks.extend([_fetch_edge_proxy, _fetch_youdao_mobile_proxy])
+        yd_tasks.append(_fetch_youdao_mobile_proxy)
+        edge_tasks.append(_fetch_edge_proxy)
 
-    futures = [_USER_HTTP_EXECUTOR.submit(task) for task in tasks]
+    yd_futs = {_USER_HTTP_EXECUTOR.submit(t) for t in yd_tasks}
+    edge_futs = {_USER_HTTP_EXECUTOR.submit(t) for t in edge_tasks}
+    all_futs = list(yd_futs | edge_futs)
+    pending = set(all_futs)
+    deadline = time.monotonic() + 4.6
+    edge_fallback = ""
+    edge_deadline: Optional[float] = None
+    chosen = ""
     try:
-        for f in concurrent.futures.as_completed(futures, timeout=4.6):
-            try:
-                res = f.result()
-                if res and res.strip():
-                    val = res.strip()
-                    _cache_set(clean, val)
-                    return val
-            except Exception:
-                pass
-    except concurrent.futures.TimeoutError:
-        pass
+        while pending:
+            now = time.monotonic()
+            stop_at = min(deadline, edge_deadline) if edge_deadline is not None else deadline
+            rem = stop_at - now
+            if rem <= 0:
+                break
+            done, pending = concurrent.futures.wait(
+                pending, timeout=rem, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            if not done:
+                break
+            for f in done:
+                try:
+                    res = (f.result() or "").strip()
+                except Exception:
+                    res = ""
+                if not res:
+                    continue
+                if f in yd_futs:
+                    chosen = res
+                    break
+                if not edge_fallback:
+                    edge_fallback = res
+                    edge_deadline = min(deadline, time.monotonic() + _YOUDAO_GRACE_SINGLE_SEC)
+            if chosen:
+                break
+            if edge_fallback and not (pending & yd_futs):
+                chosen = edge_fallback
+                break
     finally:
-        for other in futures:
+        for other in all_futs:
             if not other.done():
                 other.cancel()
+
+    val = chosen or edge_fallback
+    if val:
+        if domain:
+            val = _maybe_refine_domain_translation(clean, val, domain)
+        _cache_set(cache_key, val)
+        return val
 
     # 兜底轨：有道词典开放 Suggest 极速释义备用轨（仅限 <=2 词且词头精确匹配，防止前缀联想毒化长句/未知词缓存）
     if len(clean.split()) <= 2:
@@ -1926,7 +2090,7 @@ def translate_text(text: str) -> str:
                         exp = entries[0]["explain"].strip()
                         clean_exp = _LEADING_BRACKET_TAG_RE.sub('', exp)
                         if clean_exp:
-                            _cache_set(clean, clean_exp)
+                            _cache_set(cache_key, clean_exp)
                             return clean_exp
         except Exception:
             pass
@@ -1934,8 +2098,8 @@ def translate_text(text: str) -> str:
     return ""
 
 
-def translate_batch(texts: List[str]) -> List[str]:
-    """批量并发翻译多条字幕（Edge 批量数组 + 有道换行批处理竞速），显著消除逐句请求阻塞与限流。"""
+def translate_batch(texts: List[str], domain: str = "") -> List[str]:
+    """批量并发翻译多条字幕（自动按有道 ~600 字上限分块并行 + 有道优先竞速 + 领域多义词定向消歧）。"""
     if not texts:
         return []
 
@@ -1946,7 +2110,7 @@ def translate_batch(texts: List[str]) -> List[str]:
         if not orig_s:
             continue
         prep = " ".join((preprocess_for_translation(orig_s) or orig_s).splitlines()).strip()
-        cached = _cache_get(prep) or _cache_get(orig_s)
+        cached = _cache_get(_trans_cache_key(prep, domain)) or _cache_get(_trans_cache_key(orig_s, domain))
         if cached is not None:
             results[idx] = cached
         elif prep:
@@ -1957,99 +2121,75 @@ def translate_batch(texts: List[str]) -> List[str]:
 
     if _is_network_mocked():
         for idx, orig_s, prep in uncached:
-            val = translate_text(prep)
+            val = translate_text(prep, domain=domain)
             results[idx] = val
             if val:
-                _cache_set(orig_s, val)
+                _cache_set(_trans_cache_key(orig_s, domain), val)
         return results
 
-    uncached_clean = [u[2] for u in uncached]
-
-    def _batch_edge() -> List[str]:
-        try:
-            raw = _http_post_keepalive(
-                "https",
-                "edge.microsoft.com",
-                "/translate/translatetext?from=&to=zh-Hans&isEnterpriseClient=false",
-                json.dumps(uncached_clean).encode("utf-8"),
-                {
-                    "Content-Type": "application/json",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
-                },
-                timeout=3.5,
-            )
-            parsed = json.loads(raw.decode("utf-8"))
-            if isinstance(parsed, list) and len(parsed) == len(uncached_clean):
-                out = []
-                for item in parsed:
-                    tr_list = item.get("translations") if isinstance(item, dict) else None
-                    out.append((tr_list[0].get("text", "") if tr_list else "").strip())
-                if any(out):
-                    return out
-        except Exception:
-            pass
-        return []
-
-    def _batch_youdao_jsonapi() -> List[str]:
-        try:
-            data = urllib.parse.urlencode({"q": "\n".join(uncached_clean), "le": "en", "t": "1", "client": "web", "keyfrom": "webdict"}).encode("utf-8")
-            raw = _http_post_keepalive(
-                "https",
-                "dict.youdao.com",
-                "/jsonapi_s?doctype=json&jsonversion=4",
-                data,
-                {
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                },
-                timeout=3.5,
-            )
-            lines = _parse_youdao_jsonapi_s(raw)
-            if len(lines) == len(uncached_clean):
-                return lines
-        except Exception:
-            pass
-        return []
-
-    def _batch_youdao_mobile() -> List[str]:
-        try:
-            data = urllib.parse.urlencode({"inputtext": "\n".join(uncached_clean), "type": "AUTO"}).encode("utf-8")
-            raw = _http_post_keepalive(
-                "https",
-                "m.youdao.com",
-                "/translate",
-                data,
-                {
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
-                },
-                timeout=3.8,
-            )
-            lines = _parse_youdao_mobile_translate(raw)
-            if len(lines) == len(uncached_clean):
-                return lines
-        except Exception:
-            pass
-        return []
-
-    batch_out: List[str] = []
-    batch_tasks = [_batch_edge, _batch_youdao_jsonapi, _batch_youdao_mobile]
+    chunks = _chunk_batch_items(uncached)
     live_proxies = _get_live_system_proxy()
-    if live_proxies:
-        def _batch_edge_proxy() -> List[str]:
+
+    def _make_chunk_tasks(chunk_clean: List[str]):
+        joined_q = "\n".join(chunk_clean)
+
+        def _batch_youdao_jsonapi() -> List[str]:
             try:
-                raw = _http_post_via_proxy(
-                    "https://edge.microsoft.com/translate/translatetext?from=&to=zh-Hans&isEnterpriseClient=false",
-                    json.dumps(uncached_clean).encode("utf-8"),
+                data = urllib.parse.urlencode({"q": joined_q, "le": "en", "t": "1", "client": "web", "keyfrom": "webdict"}).encode("utf-8")
+                raw = _http_post_keepalive(
+                    "https",
+                    "dict.youdao.com",
+                    "/jsonapi_s?doctype=json&jsonversion=4",
+                    data,
+                    {
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    },
+                    timeout=3.5,
+                )
+                lines = _parse_youdao_jsonapi_s(raw)
+                if len(lines) == len(chunk_clean):
+                    return lines
+            except Exception:
+                pass
+            return []
+
+        def _batch_youdao_mobile() -> List[str]:
+            try:
+                data = urllib.parse.urlencode({"inputtext": joined_q, "type": "AUTO"}).encode("utf-8")
+                raw = _http_post_keepalive(
+                    "https",
+                    "m.youdao.com",
+                    "/translate",
+                    data,
+                    {
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
+                    },
+                    timeout=3.8,
+                )
+                lines = _parse_youdao_mobile_translate(raw)
+                if len(lines) == len(chunk_clean):
+                    return lines
+            except Exception:
+                pass
+            return []
+
+        def _batch_edge() -> List[str]:
+            try:
+                raw = _http_post_keepalive(
+                    "https",
+                    "edge.microsoft.com",
+                    "/translate/translatetext?from=&to=zh-Hans&isEnterpriseClient=false",
+                    json.dumps(chunk_clean).encode("utf-8"),
                     {
                         "Content-Type": "application/json",
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
                     },
-                    live_proxies,
-                    timeout=4.5,
+                    timeout=3.5,
                 )
                 parsed = json.loads(raw.decode("utf-8"))
-                if isinstance(parsed, list) and len(parsed) == len(uncached_clean):
+                if isinstance(parsed, list) and len(parsed) == len(chunk_clean):
                     out = []
                     for item in parsed:
                         tr_list = item.get("translations") if isinstance(item, dict) else None
@@ -2060,55 +2200,158 @@ def translate_batch(texts: List[str]) -> List[str]:
                 pass
             return []
 
-        def _batch_youdao_mobile_proxy() -> List[str]:
-            try:
-                raw = _http_post_via_proxy(
-                    "https://m.youdao.com/translate",
-                    urllib.parse.urlencode({"inputtext": "\n".join(uncached_clean), "type": "AUTO"}).encode("utf-8"),
-                    {
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
-                    },
-                    live_proxies,
-                    timeout=4.5,
-                )
-                lines = _parse_youdao_mobile_translate(raw)
-                if len(lines) == len(uncached_clean):
-                    return lines
-            except Exception:
-                pass
-            return []
-        batch_tasks.extend([_batch_edge_proxy, _batch_youdao_mobile_proxy])
+        yd_list = [_batch_youdao_jsonapi, _batch_youdao_mobile]
+        edge_list = [_batch_edge]
+        if live_proxies:
+            def _batch_youdao_mobile_proxy() -> List[str]:
+                try:
+                    raw = _http_post_via_proxy(
+                        "https://m.youdao.com/translate",
+                        urllib.parse.urlencode({"inputtext": joined_q, "type": "AUTO"}).encode("utf-8"),
+                        {
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "User-Agent": "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",
+                        },
+                        live_proxies,
+                        timeout=4.5,
+                    )
+                    lines = _parse_youdao_mobile_translate(raw)
+                    if len(lines) == len(chunk_clean):
+                        return lines
+                except Exception:
+                    pass
+                return []
 
-    futures = [_HTTP_RACE_EXECUTOR.submit(t) for t in batch_tasks]
+            def _batch_edge_proxy() -> List[str]:
+                try:
+                    raw = _http_post_via_proxy(
+                        "https://edge.microsoft.com/translate/translatetext?from=&to=zh-Hans&isEnterpriseClient=false",
+                        json.dumps(chunk_clean).encode("utf-8"),
+                        {
+                            "Content-Type": "application/json",
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
+                        },
+                        live_proxies,
+                        timeout=4.5,
+                    )
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if isinstance(parsed, list) and len(parsed) == len(chunk_clean):
+                        out = []
+                        for item in parsed:
+                            tr_list = item.get("translations") if isinstance(item, dict) else None
+                            out.append((tr_list[0].get("text", "") if tr_list else "").strip())
+                        if any(out):
+                            return out
+                except Exception:
+                    pass
+                return []
+            yd_list.append(_batch_youdao_mobile_proxy)
+            edge_list.append(_batch_edge_proxy)
+        return yd_list, edge_list
+
+    # 先统一提交全部有道分块任务、再提交 Edge 容灾任务，避免慢速 Edge 占满线程池饿死有道
+    fut_meta: Dict[concurrent.futures.Future, Tuple[int, bool]] = {}
+    chunk_tasks = [_make_chunk_tasks([u[2] for u in ch]) for ch in chunks]
+    chunk_states: List[Dict[str, Any]] = [
+        {
+            "expected": len(ch),
+            "pending_yd": len(yd_l),
+            "resolved": None,
+            "edge_res": None,
+            "edge_deadline": None,
+            "futs": [],
+        }
+        for ch, (yd_l, _) in zip(chunks, chunk_tasks)
+    ]
+
+    for ci, (yd_l, _) in enumerate(chunk_tasks):
+        for fn in yd_l:
+            fut = _HTTP_RACE_EXECUTOR.submit(fn)
+            fut_meta[fut] = (ci, True)
+            chunk_states[ci]["futs"].append(fut)
+    for ci, (_, edge_l) in enumerate(chunk_tasks):
+        for fn in edge_l:
+            fut = _HTTP_RACE_EXECUTOR.submit(fn)
+            fut_meta[fut] = (ci, False)
+            chunk_states[ci]["futs"].append(fut)
+
+    pending = set(fut_meta.keys())
+    overall_deadline = time.monotonic() + 5.2
     try:
-        for f in concurrent.futures.as_completed(futures, timeout=5.0):
-            try:
-                res = f.result()
-                if res and len(res) == len(uncached_clean) and any(res):
-                    batch_out = res
-                    break
-            except Exception:
-                pass
-    except concurrent.futures.TimeoutError:
-        pass
+        while pending:
+            now = time.monotonic()
+            stop_at = overall_deadline
+            unresolved = False
+            for st in chunk_states:
+                if st["resolved"] is not None:
+                    continue
+                unresolved = True
+                if st["edge_deadline"] is not None and st["edge_deadline"] < stop_at:
+                    stop_at = st["edge_deadline"]
+            if not unresolved:
+                break
+            rem = stop_at - now
+            if rem <= 0:
+                done = set()
+            else:
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=rem, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+            for f in done:
+                ci, is_yd = fut_meta[f]
+                st = chunk_states[ci]
+                if is_yd:
+                    st["pending_yd"] -= 1
+                if st["resolved"] is not None:
+                    continue
+                try:
+                    res = f.result()
+                except Exception:
+                    res = []
+                if not (res and len(res) == st["expected"] and any(res)):
+                    continue
+                if is_yd:
+                    st["resolved"] = res
+                    for of in st["futs"]:
+                        if not of.done():
+                            of.cancel()
+                        pending.discard(of)
+                elif st["edge_res"] is None:
+                    st["edge_res"] = res
+                    st["edge_deadline"] = min(overall_deadline, time.monotonic() + _YOUDAO_GRACE_BATCH_SEC)
+            now2 = time.monotonic()
+            for st in chunk_states:
+                if st["resolved"] is None and st["edge_res"] is not None and (
+                    st["pending_yd"] <= 0 or (st["edge_deadline"] is not None and now2 >= st["edge_deadline"])
+                ):
+                    st["resolved"] = st["edge_res"]
+                    for of in st["futs"]:
+                        if not of.done():
+                            of.cancel()
+                        pending.discard(of)
+            if now2 >= overall_deadline:
+                break
     finally:
-        for other in futures:
-            if not other.done():
-                other.cancel()
+        for f in fut_meta:
+            if not f.done():
+                f.cancel()
 
-    if batch_out:
-        for (idx, orig_s, prep), val in zip(uncached, batch_out):
+    for ch, st in zip(chunks, chunk_states):
+        chunk_out = st["resolved"] if st["resolved"] is not None else (st["edge_res"] or [])
+        if not chunk_out:
+            continue
+        for (idx, orig_s, prep), val in zip(ch, chunk_out):
             if val:
-                _cache_set(prep, val)
-                _cache_set(orig_s, val)
+                if domain:
+                    val = _maybe_refine_domain_translation(prep, val, domain)
+                _cache_set(_trans_cache_key(prep, domain), val)
+                _cache_set(_trans_cache_key(orig_s, domain), val)
                 results[idx] = val
             else:
-                single = translate_text(prep)
+                single = translate_text(prep, domain=domain)
                 results[idx] = single
                 if single:
-                    _cache_set(orig_s, single)
-        return results
+                    _cache_set(_trans_cache_key(orig_s, domain), single)
 
     return results
 
@@ -2842,7 +3085,8 @@ def enrich_lookup_sync(fast_data: Dict[str, Any], on_partial_update: Optional[Ca
 
         def _task_trans():
             text_for_trans = preprocess_for_translation(polished_base)
-            return translate_text(text_for_trans)
+            dom = detect_translation_domain([text_for_trans, context_sentence])
+            return translate_text(text_for_trans, domain=dom)
 
         def _task_grammar():
             try:

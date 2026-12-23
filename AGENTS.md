@@ -450,5 +450,17 @@
    - `InteractiveSubtitleText.measure_height_for_width` 缓存必须保持只读无副作用，且在 `set_font_size` / `set_font_weight` / `set_text` 全部变更入口复位 `_cached_width = -1`；`_apply_smooth_step` 需兼容 `<= 4px` `_dwm_pad_h` 步进避免动画振荡；
    - 全仓库 `desktop/*.py` 严禁裸用 `ctypes.windll.*`，统一使用显式 `argtypes` / `restype` 的模块级 `WinDLL(..., use_last_error=True)`；`win_ocr.py` 在线手写路径必须显式导入 `urllib.error` 并走 `ProxyHandler({})` 直连 opener。
 
+---
+
+## 32. 🌏 有道批量 `~600` 字符截断分块、优先竞速与领域缓存隔离规约
+
+1. **有道批量请求严禁超过 `~600` 字符上限**：
+   - `dict.youdao.com/jsonapi_s` 与 `m.youdao.com/translate` 实测在单次请求超过 `~600` 字符时会静默截断为前 `9` 行，导致行数不匹配被丢弃并让微软 Edge 垄断整片 YouTube 字幕；
+   - `translate_batch` 必须经 `_chunk_batch_items` 按 `<= 6` 行且 `<= 420` 字符切分并发，并先提交全部有道分块任务、后提交 Edge 容灾任务防止线程池饥饿。
+2. **有道优先竞速窗口与容灾底线**：
+   - `translate_text` 与 `translate_batch` 若 Edge 先返回而有道仍在途，应提供短优雅等待窗口（单句 `0.45s` / 批量 `0.65s`）；一旦有道任务全部失败或超时则立即采用 Edge 兜底，严禁额外阻塞断网场景。
+3. **领域缓存键严格隔离**：
+   - 携带领域标签（`cs_net` / `cs`）的翻译结果与去重键必须经 `_trans_cache_key(text, domain)` 与通用键（`domain=""`）物理隔离，严禁让技术语境消歧结果反向污染非技术视频（如难民/国籍语境）。
+
 
 

@@ -1,5 +1,16 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.9 (2026-12-23)
+
+> **字幕有道分块防截断、优先竞速与领域多义词消歧**：彻底解决有道批量翻译在 `~600` 字符处静默截断导致微软 Edge 垄断 YouTube 字幕、使技术语境短句（如 `it's stateless`）被误译为“无国籍/无国界”的问题，保持精简零大模型依赖。
+
+- **有道批量安全分块与优先竞速（[`desktop/dictionary_service.py`](desktop/dictionary_service.py)）**：
+  - 新增 `_chunk_batch_items`，在 `translate_batch` 中将长批按 `<= 6` 行且 `<= 420` 字符自动分块并发，先提交全部有道分块任务、后提交 Edge 容灾任务，避免 `~600` 字符静默截断与线程池饥饿；
+  - 在 `translate_text` 与 `translate_batch` 中引入有道优先竞速优雅等待窗口（单句 `0.45s`、批量 `0.65s`）：Edge 先到时短暂等待有道结果，有道全失败则立即返回 Edge 兜底，不增加断网延迟。
+- **轻量领域识别、误译定向重译与缓存隔离（[`desktop/dictionary_service.py`](desktop/dictionary_service.py)、[`desktop/subtitle_engine.py`](desktop/subtitle_engine.py)）**：
+  - 新增 `detect_translation_domain`（轻量识别 `cs_net` / `cs`，并在出现难民/国籍/护照等非技术语境关键词时保持 `""`）与 `_maybe_refine_domain_translation`：仅在专业视频中命中典型误译（如 `stateless`→`无国籍/无国界`、`packet`→`包裹`、`socket`→`插槽`、`stack`→`堆`、`by reference`→`推荐`、`flush buffer`→`冲洗`、`thread`→`线已经`）时携带单句领域前缀定向重译并剥离前缀；
+  - 新增 `_trans_cache_key(text, domain)` 按领域隔离翻译缓存与 `_pending_trans` 去重键，并在 `LiveSubtitleEngine` 中同步维护 `_transcript_domain`（外挂字幕预译/窗口补译及 OCR 推理全链路透传，切回 OCR 或清空时复位），确保同一英文短句在技术与非技术视频间互不污染。
+
 ## v2.4.8 (2026-12-21)
 
 > **YouTube 自动切集防跑偏、一键归位修复与全模块无损性能优化**：修复视频播完跳转下一集后字幕飞至顶部、「归位」按钮无响应及字幕微抖问题，并对字幕引擎、字幕悬浮窗、词典、语法、OCR 与定格交互 8 个模块完成零行为变更的热路径优化与全量 64 位 `WinDLL` 加固。

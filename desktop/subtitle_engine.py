@@ -59,6 +59,8 @@ from .database import get_setting, set_setting
 from .dictionary_service import (
     translate_text,
     translate_batch,
+    detect_translation_domain,
+    _trans_cache_key,
     preprocess_for_translation,
     prewarm_translation_connections,
     _open_url_direct,
@@ -3165,6 +3167,7 @@ class LiveSubtitleEngine(QObject):
         self._ocr_forced: bool = False
         self._transcript_segments: List[Dict[str, Any]] = []
         self._transcript_title: str = ""
+        self._transcript_domain: str = ""
         self._transcript_index: int = 0
         self._current_video_id: str = ""
         self._suppressed_video_id: str = ""
@@ -3390,6 +3393,7 @@ class LiveSubtitleEngine(QObject):
             self._mode = "ocr"
             self._transcript_segments = []
             self._transcript_title = ""
+            self._transcript_domain = ""
             self._transcript_index = 0
             self._current_video_id = ""
             self._suppressed_video_id = ""
@@ -3427,6 +3431,7 @@ class LiveSubtitleEngine(QObject):
             self._ocr_forced = True
             self._transcript_segments = []
             self._transcript_title = ""
+            self._transcript_domain = ""
             self._auto_yt_suppressed_title = self._last_auto_yt_title
             self._suppressed_video_id = self._current_video_id
             self._loading_video_id = ""
@@ -3460,6 +3465,7 @@ class LiveSubtitleEngine(QObject):
             self._mode = "ocr"
             self._transcript_segments = []
             self._transcript_title = ""
+            self._transcript_domain = ""
             self._auto_yt_suppressed_title = self._last_auto_yt_title
             self._suppressed_video_id = self._current_video_id
             self._loading_video_id = ""
@@ -3553,6 +3559,7 @@ class LiveSubtitleEngine(QObject):
         self._mode = "ocr"
         self._transcript_segments = []
         self._transcript_title = ""
+        self._transcript_domain = ""
         self._transcript_index = 0
         self._current_video_id = ""
         self._playback_sec = 0.0
@@ -3647,8 +3654,13 @@ class LiveSubtitleEngine(QObject):
                     if reset_emit:
                         self._emit_snapshot()
                     return
+                loaded_title = res.get("title", "") or fallback_title or canon_vid
+                loaded_domain = detect_translation_domain(
+                    [s.get("en_text", "") for s in segments[:60]],
+                    title=loaded_title,
+                )
                 for seg in segments:
-                    cached = self._get_cached_translation(seg.get("en_text", ""))
+                    cached = self._get_cached_translation(seg.get("en_text", ""), domain=loaded_domain)
                     if cached:
                         seg["cn_text"] = cached
                 with self._state_lock:
@@ -3657,7 +3669,8 @@ class LiveSubtitleEngine(QObject):
                     init_sec = float(self._latest_uia_sec) if self._latest_uia_sec is not None else 0.0
                     self._current_video_id = canon_vid
                     self._transcript_segments = segments
-                    self._transcript_title = res.get("title", "") or fallback_title or canon_vid
+                    self._transcript_title = loaded_title
+                    self._transcript_domain = loaded_domain
                     self._last_auto_yt_title = fallback_title or self._transcript_title
                     self._manual_time_offset = 0.0
                     self._playback_sec = init_sec
@@ -3759,8 +3772,13 @@ class LiveSubtitleEngine(QObject):
                     with self._state_lock:
                         self._no_caption_vids.add(vid)
                     return
+                loaded_title = res.get("title", "") or yt_title
+                loaded_domain = detect_translation_domain(
+                    [s.get("en_text", "") for s in segments[:60]],
+                    title=loaded_title,
+                )
                 for seg in segments:
-                    cached = self._get_cached_translation(seg.get("en_text", ""))
+                    cached = self._get_cached_translation(seg.get("en_text", ""), domain=loaded_domain)
                     if cached:
                         seg["cn_text"] = cached
                 with self._state_lock:
@@ -3773,7 +3791,8 @@ class LiveSubtitleEngine(QObject):
                     init_sec = float(self._latest_uia_sec) if self._latest_uia_sec is not None else 0.0
                     self._current_video_id = vid
                     self._transcript_segments = segments
-                    self._transcript_title = res.get("title", "") or yt_title
+                    self._transcript_title = loaded_title
+                    self._transcript_domain = loaded_domain
                     self._manual_time_offset = 0.0
                     self._playback_sec = init_sec
                     self._playback_rate = 1.0
@@ -5342,38 +5361,48 @@ class LiveSubtitleEngine(QObject):
         uy2 = max(item[5] for item in valid_lines)
         return text, (ux1, uy1, ux2 - ux1, uy2 - uy1)
 
-    def _get_cached_translation(self, en_text: str) -> Optional[str]:
-        key = en_text.strip()
-        if not key:
+    def _get_cached_translation(self, en_text: str, domain: str = "") -> Optional[str]:
+        raw = en_text.strip()
+        if not raw:
             return ""
+        key = _trans_cache_key(raw, domain)
         with self._cache_lock:
             val = self._trans_cache.get(key)
             if val is not None:
                 self._trans_cache.move_to_end(key)
             return val
 
-    def _put_cached_translation(self, en_text: str, cn_text: str):
-        key = en_text.strip()
-        if not key or not cn_text:
+    def _put_cached_translation(self, en_text: str, cn_text: str, domain: str = ""):
+        raw = en_text.strip()
+        if not raw or not cn_text:
             return
+        key = _trans_cache_key(raw, domain)
         with self._cache_lock:
             self._trans_cache[key] = cn_text
             self._trans_cache.move_to_end(key)
             while len(self._trans_cache) > 400:
                 self._trans_cache.popitem(last=False)
 
+    def _infer_ocr_domain(self, en_text: str) -> str:
+        with self._state_lock:
+            win_title = self._last_seen_win_title
+            recent = [e.en_text for e in self._stitcher.history[-8:]]
+        return detect_translation_domain([en_text] + recent, title=win_title)
+
     def _translate_sync_cached(self, en_text: str) -> str:
-        cached = self._get_cached_translation(en_text)
+        dom = self._infer_ocr_domain(en_text)
+        cached = self._get_cached_translation(en_text, domain=dom)
         if cached is not None:
             return cached
         prepared = preprocess_for_translation(en_text)
-        cn = translate_text(prepared or en_text)
+        cn = translate_text(prepared or en_text, domain=dom)
         if cn:
-            self._put_cached_translation(en_text, cn)
+            self._put_cached_translation(en_text, cn, domain=dom)
         return cn
 
     def _schedule_active_translation(self, active_en: str, session_id: int):
-        cached = self._get_cached_translation(active_en)
+        dom = self._infer_ocr_domain(active_en)
+        cached = self._get_cached_translation(active_en, domain=dom)
         if cached is not None:
             with self._cache_lock:
                 self._active_trans_seq += 1
@@ -5447,7 +5476,8 @@ class LiveSubtitleEngine(QObject):
                 self._active_worker_running = False
 
     def _ensure_entry_translated(self, entry: SubtitleEntry, session_id: int):
-        cached = self._get_cached_translation(entry.en_text)
+        dom = self._infer_ocr_domain(entry.en_text)
+        cached = self._get_cached_translation(entry.en_text, domain=dom)
         if cached:
             entry.cn_text = cached
             return
@@ -5483,7 +5513,8 @@ class LiveSubtitleEngine(QObject):
     def _lookup_active_cn_best_effort(self, active_en: str) -> str:
         if not active_en:
             return ""
-        cached = self._get_cached_translation(active_en)
+        dom = self._infer_ocr_domain(active_en)
+        cached = self._get_cached_translation(active_en, domain=dom)
         if cached:
             return cached
         if self._last_active_en_translated and self._last_active_cn:
@@ -5533,8 +5564,13 @@ class LiveSubtitleEngine(QObject):
                         if self._running and sid == self._session_id:
                             self.transcript_error.emit("该视频字幕轨为空")
                     return
+                loaded_title = res.get("title", "")
+                loaded_domain = detect_translation_domain(
+                    [s.get("en_text", "") for s in segments[:60]],
+                    title=loaded_title,
+                )
                 for seg in segments:
-                    cached = self._get_cached_translation(seg.get("en_text", ""))
+                    cached = self._get_cached_translation(seg.get("en_text", ""), domain=loaded_domain)
                     if cached:
                         seg["cn_text"] = cached
                 with self._state_lock:
@@ -5542,7 +5578,8 @@ class LiveSubtitleEngine(QObject):
                         return
                     self._current_video_id = res.get("video_id", vid_hint)
                     self._transcript_segments = segments
-                    self._transcript_title = res.get("title", "")
+                    self._transcript_title = loaded_title
+                    self._transcript_domain = loaded_domain
                     if self._transcript_title:
                         self._last_auto_yt_title = self._transcript_title
                     init_sec = float(self._latest_uia_sec) if self._latest_uia_sec is not None else 0.0
@@ -5652,6 +5689,7 @@ class LiveSubtitleEngine(QObject):
                     return
                 n = len(self._transcript_segments)
                 cur_idx = max(0, min(n - 1, int(self._transcript_index)))
+                domain = self._transcript_domain
 
             win_lo = max(0, cur_idx - 2)
             win_hi = min(n, cur_idx + 18)
@@ -5679,28 +5717,29 @@ class LiveSubtitleEngine(QObject):
                         en_t = (seg.get("en_text") or "").strip()
                         if not en_t:
                             continue
-                        cached = self._get_cached_translation(en_t)
+                        cached = self._get_cached_translation(en_t, domain=domain)
                         if cached:
                             seg["cn_text"] = cached
                             continue
                         if en_t in batch_by_text:
                             batch_by_text[en_t].append(i)
                             continue
+                        pkey = _trans_cache_key(en_t, domain)
                         with self._cache_lock:
-                            if en_t in self._pending_trans:
+                            if pkey in self._pending_trans:
                                 continue
-                            self._pending_trans.add(en_t)
+                            self._pending_trans.add(pkey)
                         batch_by_text[en_t] = [i]
 
                 if not batch_by_text:
                     continue
                 unique_texts = list(batch_by_text.keys())
                 try:
-                    cns = translate_batch(unique_texts)
+                    cns = translate_batch(unique_texts, domain=domain)
                 finally:
                     with self._cache_lock:
                         for en_t in unique_texts:
-                            self._pending_trans.discard(en_t)
+                            self._pending_trans.discard(_trans_cache_key(en_t, domain))
                 changed = False
                 with self._state_lock:
                     if not self._running or sid != self._session_id or len(self._transcript_segments) != n:
@@ -5708,7 +5747,7 @@ class LiveSubtitleEngine(QObject):
                     for en_t, cn in zip(unique_texts, cns):
                         if not cn:
                             continue
-                        self._put_cached_translation(en_t, cn)
+                        self._put_cached_translation(en_t, cn, domain=domain)
                         for i in batch_by_text[en_t]:
                             if (self._transcript_segments[i].get("en_text") or "").strip() == en_t:
                                 if not self._transcript_segments[i].get("cn_text"):
@@ -5723,6 +5762,7 @@ class LiveSubtitleEngine(QObject):
         with self._state_lock:
             lo = max(0, center_idx - radius_before)
             hi = min(len(self._transcript_segments), center_idx + radius_after)
+            domain = self._transcript_domain
             pending_jobs: List[Tuple[int, str]] = []
             for idx in range(lo, hi):
                 seg = self._transcript_segments[idx]
@@ -5731,14 +5771,15 @@ class LiveSubtitleEngine(QObject):
                 en_txt = (seg.get("en_text") or "").strip()
                 if not en_txt:
                     continue
-                cached = self._get_cached_translation(en_txt)
+                cached = self._get_cached_translation(en_txt, domain=domain)
                 if cached:
                     seg["cn_text"] = cached
                     continue
+                pkey = _trans_cache_key(en_txt, domain)
                 with self._cache_lock:
-                    if en_txt in self._pending_trans:
+                    if pkey in self._pending_trans:
                         continue
-                    self._pending_trans.add(en_txt)
+                    self._pending_trans.add(pkey)
                 pending_jobs.append((idx, en_txt))
 
         if not pending_jobs:
@@ -5749,14 +5790,14 @@ class LiveSubtitleEngine(QObject):
                 with self._state_lock:
                     if not self._running or session_id != self._session_id:
                         return
-                cns = translate_batch([txt for _, txt in pending_jobs])
+                cns = translate_batch([txt for _, txt in pending_jobs], domain=domain)
                 changed = False
                 with self._state_lock:
                     if self._running and session_id == self._session_id:
                         n = len(self._transcript_segments)
                         for (i, txt), cn in zip(pending_jobs, cns):
                             if cn and i < n and (self._transcript_segments[i].get("en_text") or "").strip() == txt:
-                                self._put_cached_translation(txt, cn)
+                                self._put_cached_translation(txt, cn, domain=domain)
                                 if not self._transcript_segments[i].get("cn_text"):
                                     self._transcript_segments[i]["cn_text"] = cn
                                     changed = True
@@ -5765,14 +5806,14 @@ class LiveSubtitleEngine(QObject):
             finally:
                 with self._cache_lock:
                     for _, txt in pending_jobs:
-                        self._pending_trans.discard(txt)
+                        self._pending_trans.discard(_trans_cache_key(txt, domain))
 
         try:
             self._history_executor.submit(_task)
         except RuntimeError:
             with self._cache_lock:
                 for _, txt in pending_jobs:
-                    self._pending_trans.discard(txt)
+                    self._pending_trans.discard(_trans_cache_key(txt, domain))
 
     def _emit_snapshot(self):
         with self._state_lock:
