@@ -3386,7 +3386,21 @@ class BilingualSubtitleWindow(QWidget):
             return self.height()
         return max(42, self.height() - getattr(self, "_dwm_pad_h", 0))
 
-    def _sync_hud_hover_geometry(self):
+    def _single_line_bottom_lift(self) -> int:
+        """单行模式（仅英文 / 仅中文）自动定位时预留的底部抬升量，使字幕保持双语模式英文行的垂直位置。"""
+        if self._display_lang not in ("en_only", "cn_only"):
+            return 0
+        cn_px = max(11, int(round(self._font_size_pt * 1.125)))
+        f = _make_ui_font(10.0, weight=QFont.Weight.Normal)
+        f.setPixelSize(cn_px)
+        # 对应双语模式下第二行中文高度（字高 + contentsMargins 上下 3px）+ 行间距 5px
+        return QFontMetrics(f).height() + 3 + 5
+
+    def _uses_player_bottom_anchor(self) -> bool:
+        """当前是否按播放器/屏幕底部对齐（而非 OCR 模式紧贴原字幕矩形遮盖）。"""
+        return self._current_mode == "transcript" or self._latest_native_box is None
+
+    def _sync_hud_hover_geometry(self, bottom_lift_delta: int = 0):
         if self._view_mode != MODE_INPLACE_HUD:
             return
         self.hud_en_widget._relayout(max(120, self.width() - 60))
@@ -3397,9 +3411,9 @@ class BilingualSubtitleWindow(QWidget):
         need_h = self._measure_hud_height_for_width(self.width())
         base_h = self._hud_base_height()
         pad = getattr(self, "_dwm_pad_h", 0)
-        if need_h > base_h or abs(base_h - need_h) >= 4:
+        if bottom_lift_delta != 0 or need_h > base_h or abs(base_h - need_h) >= 4:
             if self._last_follow_anchor is not None and self._auto_follow:
-                anchor_bottom = self.y() + base_h
+                anchor_bottom = self.y() + base_h - bottom_lift_delta
                 screen = self.screen() or QApplication.primaryScreen()
                 avail = screen.availableGeometry() if screen else QRect(0, 0, 1280, 800)
                 new_y = max(avail.top() + 4, min(avail.bottom() - need_h - pad - 4, anchor_bottom - need_h))
@@ -3962,7 +3976,7 @@ class BilingualSubtitleWindow(QWidget):
                 target_h = self._measure_hud_height_for_width(target_w)
                 pad = getattr(self, "_dwm_pad_h", 0)
                 tx = max(avail.left() + 4, min(avail.right() - target_w - 4, avail.center().x() - target_w // 2))
-                ty = max(avail.top() + 4, avail.bottom() - target_h - pad - 54)
+                ty = max(avail.top() + 4, avail.bottom() - target_h - pad - 54 - self._single_line_bottom_lift())
                 rect = QRect(tx, ty, target_w, target_h + pad)
                 self._hud_target_rect = rect
                 self._last_follow_anchor = (rect.center().x(), rect.center().y())
@@ -4326,8 +4340,16 @@ class BilingualSubtitleWindow(QWidget):
             self.hud_cn_label.setVisible(show_cn)
 
     def set_hud_font_size(self, pt: float):
+        old_lift = self._single_line_bottom_lift()
         self._font_size_pt = max(10.0, min(22.0, float(pt)))
-        self._apply_hud_appearance(resize_now=True)
+        new_lift = self._single_line_bottom_lift()
+        old_size = self.size()
+        self._apply_hud_appearance(resize_now=False)
+        if self._view_mode == MODE_INPLACE_HUD:
+            delta = (new_lift - old_lift) if self._uses_player_bottom_anchor() else 0
+            self._sync_hud_hover_geometry(bottom_lift_delta=delta)
+            if self.size() == old_size and delta == 0:
+                self._force_hud_full_repaint(flush_dwm=True)
 
     def set_hud_font_weight(self, weight_key: str):
         wk = str(weight_key or "normal")
@@ -4351,8 +4373,16 @@ class BilingualSubtitleWindow(QWidget):
     def set_hud_display_lang(self, lang: str):
         if lang not in ("bilingual", "en_only", "cn_only"):
             return
+        old_lift = self._single_line_bottom_lift()
         self._display_lang = lang
-        self._apply_hud_appearance(resize_now=True)
+        new_lift = self._single_line_bottom_lift()
+        old_size = self.size()
+        self._apply_hud_appearance(resize_now=False)
+        if self._view_mode == MODE_INPLACE_HUD:
+            delta = (new_lift - old_lift) if self._uses_player_bottom_anchor() else 0
+            self._sync_hud_hover_geometry(bottom_lift_delta=delta)
+            if self.size() == old_size and delta == 0:
+                self._force_hud_full_repaint(flush_dwm=True)
 
     def set_hud_width_preset(self, preset: str):
         if preset not in HUD_WIDTH_PRESETS:
@@ -4730,7 +4760,8 @@ class BilingualSubtitleWindow(QWidget):
         en_h = self.hud_en_widget.measure_height_for_width(inner_w) if en_vis else 0
         cn_vis = (self._display_lang != "en_only") and bool(self.hud_cn_label.text()) and (not self.hud_cn_label.isHidden() or self._display_lang == "cn_only")
         if cn_vis:
-            cn_h = max(self.hud_cn_label.heightForWidth(inner_w), self.hud_cn_label.sizeHint().height())
+            cn_hfw = self.hud_cn_label.heightForWidth(inner_w)
+            cn_h = cn_hfw if cn_hfw > 0 else self.hud_cn_label.sizeHint().height()
             gap = 5 if en_vis else 0
             total_h = top_h + notice_h + 26 + chrome_margin + en_h + gap + cn_h + 4
             return max(56 if not en_vis else 74, min(360, total_h))
@@ -4910,8 +4941,9 @@ class BilingualSubtitleWindow(QWidget):
             target_w = max(540, min(preset_max, min(pw + 40, avail.width() - 16)))
         target_h = self._measure_hud_height_for_width(target_w)
         pad = getattr(self, "_dwm_pad_h", 0)
+        bottom_offset = 10 + self._single_line_bottom_lift()
         tx = int(center_x - target_w // 2)
-        ty = int(bottom_y - target_h)
+        ty = int(bottom_y - bottom_offset - target_h)
         tx = max(avail.left() + 4, min(avail.right() - target_w - 4, tx))
         ty = max(avail.top() + 4, min(avail.bottom() - target_h - pad - 4, ty))
         target_rect = QRect(tx, ty, target_w, target_h + pad)

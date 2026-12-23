@@ -1,5 +1,16 @@
 # ScreenLex 更新日志 (Changelog)
 
+## v2.4.11 (2026-12-23)
+
+> **单行字幕垂直定位对齐与中文高度测量去抖**：修复「仅英文 / 仅中文」模式下自动定位掉至最底部中文行甚至更低位置的问题，并消除双语模式下短/长中文句切换时的 `+20px` 虚增跳动。
+
+- **单行模式保持双语英文行高度（[`desktop/subtitle_window.py`](desktop/subtitle_window.py)）**：
+  - 新增 `_single_line_bottom_lift()`（按双语第二行中文字号 `QFontMetrics.height() + 3 + 5` 精确计算底部抬升量）与 `_uses_player_bottom_anchor()`；
+  - 在 `_follow_player_box`（保留 `10px` 底部净空）与 `_realign_hud_position` 无播放器框兜底定位中应用抬升量；
+  - 在 `_sync_hud_hover_geometry` 中支持 `bottom_lift_delta`，并于 `set_hud_display_lang` 与 `set_hud_font_size` 中同步平移锚点（仅在非 OCR 原位遮盖模式下生效），确保双语 ↔ 仅英文 ↔ 仅中文切换与悬停工具栏展开均无跳动。
+- **修复中文标签虚增高度（[`desktop/subtitle_window.py`](desktop/subtitle_window.py)）**：
+  - `_measure_hud_height_for_width` 改为优先使用 `heightForWidth(inner_w)`（仅 `<= 0` 时回退 `sizeHint().height()`），消除 `QLabel(wordWrap=True)` 忽略实际宽度造成的高度虚增与上下抖动。
+
 ## v2.4.10 (2026-12-23)
 
 > **悬浮字幕栏顶部图标直观化优化**：将容易误解为设置/菜单的「字幕台」图标（原 `≡`）与不直观的「字幕设置」图标（原 `Aa`）替换为语义清晰的矢量图标。
